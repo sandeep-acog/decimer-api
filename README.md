@@ -15,9 +15,11 @@ You send a file, it returns the SMILES for every structure found.
 PDF / image  ──▶  rasterize (poppler)  ──▶  segment structures  ──▶  predict SMILES  ──▶  JSON
 ```
 
-For PDFs, pages are processed **one at a time** to keep memory low, so multi-page documents don't exhaust RAM.
+For PDFs, pages are rasterized and processed **strictly one at a time** to keep memory low, so multi-page documents don't exhaust RAM.
 
-**pdf2image** is used to convert PDF pages into images. It convert each page into a high-resolution image (300 DPI) and passes it to the segmentation model(decimer-segmentation). Each cropped structure is then passed to the SMILES prediction model(decimer).
+**pdf2image** is used to convert PDF pages into images. It renders each page into an image at 200 DPI and passes it to the segmentation model (decimer-segmentation). Each cropped structure is then passed to the SMILES prediction model (decimer).
+
+There are two ways in: a **web page** at `/` for humans, and a **JSON API** for scripts.
 
 ---
 
@@ -31,7 +33,8 @@ Everything else — Python, TensorFlow, poppler, the models — lives inside the
 
 ## Setup
 
-The project is two files: `Dockerfile` and `main.py`. Put them in a folder together.
+The project is `Dockerfile`, `main.py`, and `static/index.html` (the web page). Keep the
+`static/` folder next to `main.py` — the `Dockerfile` copies it into the image.
 
 ### 1. Build the image
 
@@ -78,9 +81,14 @@ On later runs the download is skipped (weights are cached in the volume).
 
 ## Usage
 
-### Option A — Browser (easiest)
+### Option A — Web page (easiest)
 
-Open **http://localhost:8000/docs** — an interactive Swagger UI. Expand `POST /predict`, click **Try it out**, choose a file, and **Execute**. The JSON response appears below.
+Open **http://localhost:8000/**. Drop a file on the page (or click to choose one). It shows a
+progress bar with the current page number, a running structure count, and a rough time
+estimate; when it finishes you get the SMILES list with copy-to-clipboard and a JSON download.
+
+The page does **not** hold a connection open while your document is processed — see
+[Long-running requests](#long-running-requests) below for why that matters.
 
 ### Option B — curl
 
@@ -89,6 +97,13 @@ curl -X POST -F "file=@yourfile.pdf" http://localhost:8000/predict
 ```
 
 Run from the folder containing the file, or give a full path. On macOS you can drag a file into the terminal after typing `-F "file=@` to auto-fill the path.
+
+This call **blocks until the whole document is done**, which can be many minutes. Add
+`--max-time 3600` to stop curl timing out on you, or use the job API below.
+
+### Option C — Swagger UI
+
+Open **http://localhost:8000/docs**. Expand `POST /predict`, click **Try it out**, choose a file, and **Execute**. Same blocking behavior as curl.
 
 ### Response format
 
@@ -106,6 +121,63 @@ Run from the folder containing the file, or give a full path. On macOS you can d
 - `count` — number of structures recognized across the whole document.
 - `smiles` — the SMILES strings, in page order.
 - `pages_with_errors` — any pages that failed individually (empty when everything worked). One bad page does **not** discard the rest of the document.
+
+---
+
+## Long-running requests
+
+A single file takes anywhere from a few seconds to well over ten minutes, depending on page
+count. Holding an HTTP connection open that long is fragile: the browser will usually wait,
+but almost nothing between it and the server will. Typical idle timeouts:
+
+| Layer | Default |
+|---|---|
+| gunicorn worker | 30 s |
+| nginx `proxy_read_timeout` | 60 s |
+| AWS ALB / GCP load balancer | 60 s |
+| Cloudflare (free/pro) | 100 s, not raisable |
+| Browsers | ~300 s idle |
+
+Every one of those timers measures *idle* time, and `POST /predict` sends nothing until it
+has finished — so a long document is minutes of dead air.
+
+Running the container directly (`-p 8000:8000`, no proxy) avoids most of this. But rather
+than depend on that, the web page uses a **job API** that never holds a connection open:
+
+```
+POST /jobs            -> 202 {"id": "a1b2c3", "status": "queued", "queued_behind": 0}
+GET  /jobs/a1b2c3     -> {"status": "running", "page": 3, "total": 40, "count": 5}
+GET  /jobs/a1b2c3     -> {"status": "done", "count": 12, "smiles": [...], ...}
+```
+
+Each request returns in milliseconds, so no timeout anywhere can fire. Use it from scripts too:
+
+```bash
+ID=$(curl -s -X POST -F "file=@yourfile.pdf" http://localhost:8000/jobs | jq -r .id)
+while :; do
+  R=$(curl -s http://localhost:8000/jobs/$ID)
+  S=$(echo "$R" | jq -r .status)
+  [ "$S" = done ] || [ "$S" = error ] && { echo "$R" | jq; break; }
+  echo "$R" | jq -r '"page \(.page)/\(.total // "?")"'
+  sleep 2
+done
+```
+
+Job fields: `status` (`queued` / `running` / `done` / `error`), `page` and `total` for
+progress, `count` for structures found so far, and `error` when something went wrong.
+
+**Jobs are held in memory.** They're lost on container restart and kept for **one hour**
+after finishing (`JOB_TTL` in `main.py`), capped at 200 (`MAX_JOBS`). Download anything you
+need to keep. If you later need jobs to survive restarts, swap the `_jobs` dict for SQLite —
+the API shape doesn't have to change.
+
+### One document at a time
+
+A single background worker thread drains the queue, so submitting five files processes them
+one after another rather than all at once. This is deliberate: the models are ~3 GB resident
+and each in-flight page adds hundreds of MB, so concurrent documents would thrash swap and
+make everything slower (see [Memory](#memory)). The UI reports how many documents are ahead
+of yours while you wait.
 
 ---
 
@@ -146,11 +218,14 @@ Lines like `Could not find cuda drivers`, `Unable to register cuDNN/cuFFT/cuBLAS
 The models sit at roughly **3 GB** resident once loaded; a request adds several hundred MB on top. Give the container **at least 5–6 GB**.
 
 - **macOS:** `--memory` cannot exceed Docker Desktop's VM allocation (**Settings → Resources → Memory**). If you set `--memory=6g` but the VM is capped at 4 GB, the container is silently limited to ~4 GB and can be killed mid-request. Raise the VM memory to match.
-- **Symptom of running out:** memory pegged near 100% with CPU near 0% and heavy disk I/O — that's swap thrashing, not progress. The page-by-page processing in `main.py` is what prevents this on multi-page PDFs; do not revert to processing whole documents at once.
+- **Symptom of running out:** memory pegged near 100% with CPU near 0% and heavy disk I/O — that's swap thrashing, not progress. The page-by-page processing in `main.py` is what prevents this on multi-page PDFs; do not revert to processing whole documents at once. In particular, `_render_page()` calls `convert_from_path(..., first_page=i, last_page=i)` on purpose — the bare `convert_from_path(path)` form renders **every page into RAM at once** before the loop even starts, which is what OOMs long PDFs.
 - Running multiple server workers multiplies the model memory per worker. One worker is the safe default.
 
 ### `def` vs `async def`
-The `/predict` handler is a plain `def` on purpose. FastAPI runs it in a threadpool, so the blocking TensorFlow call doesn't freeze the server. Changing it to `async def` would serialize all requests. Leave it as `def`.
+The handlers are plain `def` on purpose. FastAPI runs them in a threadpool, so the blocking TensorFlow call doesn't freeze the server. Changing them to `async def` would run them on the event loop and freeze every other request — including the `GET /jobs/{id}` polls the web page depends on. Leave them as `def`.
+
+### Web page not loading
+`GET /` returns a 404 with `UI not found` if `static/index.html` isn't sitting next to `main.py`. Check that the `Dockerfile` still has `COPY static ./static`, and that you rebuilt the image after adding it.
 
 ---
 
@@ -174,8 +249,15 @@ docker run -d -p 8000:8000 -v decimer-models:/root/.data --memory=5g decimer-api
 # logs
 docker logs -f <name>
 
-# test
+# web page
+open http://localhost:8000/
+
+# test (blocks until done)
 curl -X POST -F "file=@yourfile.pdf" http://localhost:8000/predict
+
+# test (returns immediately, then poll)
+curl -X POST -F "file=@yourfile.pdf" http://localhost:8000/jobs
+curl http://localhost:8000/jobs/<id>
 
 # stop / remove
 docker stop <name> && docker rm <name>

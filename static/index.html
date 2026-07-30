@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DECIMER — SMILES extraction</title>
+<style>
+  :root {
+    --bg: #f7f7f8;
+    --panel: #ffffff;
+    --border: #e2e2e6;
+    --text: #1b1b1f;
+    --muted: #6b6b76;
+    --accent: #2f6f4e;
+    --accent-soft: #e8f2ec;
+    --danger: #a33a2f;
+    --danger-soft: #fbecea;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16161a;
+      --panel: #1e1e24;
+      --border: #32323c;
+      --text: #e8e8ec;
+      --muted: #9a9aa6;
+      --accent: #6cc79a;
+      --accent-soft: #1e2f27;
+      --danger: #e8897c;
+      --danger-soft: #33211f;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 2.5rem 1.25rem 4rem;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 820px; margin: 0 auto; }
+
+  header { margin-bottom: 1.75rem; }
+  h1 { margin: 0 0 .35rem; font-size: 1.5rem; letter-spacing: -.01em; }
+  header p { margin: 0; color: var(--muted); font-size: .92rem; }
+  header a { color: inherit; }
+
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 1.25rem;
+  }
+
+  /* ---------- drop zone ---------- */
+  #drop {
+    border: 1.5px dashed var(--border);
+    border-radius: 10px;
+    background: var(--panel);
+    padding: 2.5rem 1.5rem;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  #drop:hover, #drop.over { border-color: var(--accent); background: var(--accent-soft); }
+  #drop.busy { cursor: not-allowed; opacity: .55; pointer-events: none; }
+  #drop strong { display: block; margin-bottom: .3rem; font-size: 1.02rem; }
+  #drop span { color: var(--muted); font-size: .87rem; }
+  input[type=file] { display: none; }
+
+  /* ---------- status ---------- */
+  #status { margin-top: 1.25rem; display: none; }
+  #status.show { display: block; }
+  .status-head {
+    display: flex; justify-content: space-between; align-items: baseline;
+    gap: 1rem; margin-bottom: .7rem;
+  }
+  .fname { font-weight: 600; overflow-wrap: anywhere; }
+  .stat { color: var(--muted); font-size: .85rem; white-space: nowrap; }
+
+  .bar { height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; }
+  .bar > i {
+    display: block; height: 100%; width: 0;
+    background: var(--accent); border-radius: 3px;
+    transition: width .3s ease;
+  }
+  .bar.indeterminate > i {
+    width: 35%; animation: slide 1.3s ease-in-out infinite;
+  }
+  @keyframes slide {
+    0%   { margin-left: -35%; }
+    100% { margin-left: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bar.indeterminate > i { animation: none; width: 100%; opacity: .4; }
+    .bar > i { transition: none; }
+  }
+
+  .note {
+    margin-top: .7rem; font-size: .85rem; color: var(--muted);
+  }
+
+  /* ---------- results ---------- */
+  #results { margin-top: 1.25rem; display: none; }
+  #results.show { display: block; }
+  .results-head {
+    display: flex; justify-content: space-between; align-items: center;
+    flex-wrap: wrap; gap: .75rem; margin-bottom: .9rem;
+  }
+  .results-head h2 { margin: 0; font-size: 1.05rem; }
+
+  button {
+    font: inherit; font-size: .85rem;
+    padding: .35rem .7rem;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--panel); color: var(--text);
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+
+  ol.smiles { margin: 0; padding: 0; list-style: none; counter-reset: s; }
+  ol.smiles li {
+    counter-increment: s;
+    display: flex; align-items: flex-start; gap: .75rem;
+    padding: .6rem .25rem;
+    border-top: 1px solid var(--border);
+  }
+  ol.smiles li:first-child { border-top: none; }
+  ol.smiles li::before {
+    content: counter(s);
+    color: var(--muted); font-size: .78rem; font-variant-numeric: tabular-nums;
+    min-width: 1.6rem; padding-top: .15rem; text-align: right; flex-shrink: 0;
+  }
+  ol.smiles code {
+    font-family: var(--mono); font-size: .84rem;
+    overflow-wrap: anywhere; flex: 1;
+  }
+  ol.smiles button { flex-shrink: 0; padding: .2rem .5rem; font-size: .75rem; }
+
+  .empty { color: var(--muted); font-size: .9rem; margin: 0; }
+
+  .alert {
+    margin-top: 1.25rem; padding: .8rem 1rem;
+    border: 1px solid var(--border); border-radius: 8px;
+    font-size: .88rem; display: none;
+  }
+  .alert.show { display: block; }
+  .alert.error { background: var(--danger-soft); border-color: var(--danger); color: var(--danger); }
+  .alert.warn  { background: var(--accent-soft); }
+  .alert ul { margin: .4rem 0 0; padding-left: 1.2rem; }
+
+  footer { margin-top: 2rem; font-size: .8rem; color: var(--muted); }
+  footer code { font-family: var(--mono); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Chemical structure &rarr; SMILES</h1>
+    <p>Upload a PDF or image. Structures are detected and converted to SMILES strings.
+       Scripting this? Use the <a href="/docs">API</a>.</p>
+  </header>
+
+  <div id="drop" role="button" tabindex="0" aria-label="Choose or drop a file">
+    <strong>Drop a file here, or click to choose</strong>
+    <span>PDF, PNG, JPG, TIFF or BMP</span>
+  </div>
+  <input type="file" id="picker" accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff,.bmp">
+
+  <section id="status" class="panel" aria-live="polite">
+    <div class="status-head">
+      <span class="fname" id="s-name"></span>
+      <span class="stat" id="s-stat"></span>
+    </div>
+    <div class="bar" id="s-bar"><i></i></div>
+    <p class="note" id="s-note"></p>
+  </section>
+
+  <div class="alert error" id="error" role="alert"></div>
+
+  <section id="results" class="panel">
+    <div class="results-head">
+      <h2 id="r-title"></h2>
+      <div>
+        <button id="copy-all">Copy all</button>
+        <button id="download">Download JSON</button>
+      </div>
+    </div>
+    <ol class="smiles" id="r-list"></ol>
+    <p class="empty" id="r-empty" hidden>
+      No chemical structures were found. For a document that genuinely contains none,
+      this is the correct result.
+    </p>
+    <div class="alert warn" id="page-errors"></div>
+  </section>
+
+  <footer>
+    Recognition is good but not perfect &mdash; spot-check important structures against
+    the original drawing. Stereochemistry (<code>@</code> / <code>@@</code>) is the most
+    error-prone part. Results are kept on the server for one hour.
+  </footer>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var drop    = document.getElementById("drop");
+  var picker  = document.getElementById("picker");
+  var status  = document.getElementById("status");
+  var sName   = document.getElementById("s-name");
+  var sStat   = document.getElementById("s-stat");
+  var sBar    = document.getElementById("s-bar");
+  var sFill   = sBar.querySelector("i");
+  var sNote   = document.getElementById("s-note");
+  var errBox  = document.getElementById("error");
+  var results = document.getElementById("results");
+  var rTitle  = document.getElementById("r-title");
+  var rList   = document.getElementById("r-list");
+  var rEmpty  = document.getElementById("r-empty");
+  var pErrors = document.getElementById("page-errors");
+
+  var POLL_MS = 2000;
+  var MAX_RETRIES = 10;   // ~40s of consecutive network failures before giving up
+  var busy = false;
+  var retries = 0;
+  var current = null;   // last completed job payload, for download
+
+  // ---------- helpers ----------
+
+  function show(el, on) { el.classList.toggle("show", !!on); }
+
+  function fail(msg) {
+    errBox.textContent = msg;
+    show(errBox, true);
+    finish();
+  }
+
+  function finish() {
+    busy = false;
+    drop.classList.remove("busy");
+  }
+
+  function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
+
+  function eta(startedAt, page, total) {
+    if (!startedAt || !page || !total || page >= total) return "";
+    var perPage = (Date.now() / 1000 - startedAt) / page;
+    var left = Math.round(perPage * (total - page));
+    if (left < 60) return "~" + left + "s left";
+    return "~" + Math.round(left / 60) + " min left";
+  }
+
+  // ---------- rendering ----------
+
+  function renderStatus(job) {
+    sName.textContent = job.filename || "";
+    show(status, true);
+
+    if (job.status === "queued") {
+      var ahead = job.queued_behind || 0;
+      sStat.textContent = "Queued";
+      sBar.classList.add("indeterminate");
+      sFill.style.width = "";
+      sNote.textContent = ahead
+        ? plural(ahead, "document") + " ahead of this one."
+        : "Waiting for the worker to pick it up.";
+      return;
+    }
+
+    if (job.status === "running") {
+      if (job.total) {
+        var pct = Math.round((job.page / job.total) * 100);
+        sBar.classList.remove("indeterminate");
+        sFill.style.width = pct + "%";
+        sStat.textContent = "Page " + job.page + " of " + job.total;
+        var parts = [plural(job.count || 0, "structure") + " so far"];
+        var e = eta(job.started_at, job.page, job.total);
+        if (e) parts.push(e);
+        sNote.textContent = parts.join(" · ");
+      } else {
+        sBar.classList.add("indeterminate");
+        sFill.style.width = "";
+        sStat.textContent = "Processing";
+        sNote.textContent = "Reading the document…";
+      }
+      return;
+    }
+
+    if (job.status === "error") {
+      sBar.classList.remove("indeterminate");
+      sFill.style.width = "100%";
+      sFill.style.background = "var(--danger)";
+      sStat.textContent = "Failed";
+      sNote.textContent = job.page ? "Stopped at page " + job.page + "." : "";
+      return;
+    }
+
+    // done
+    sBar.classList.remove("indeterminate");
+    sFill.style.width = "100%";
+    sStat.textContent = "Done";
+    var secs = Math.round((job.finished_at - (job.started_at || job.finished_at)));
+    sNote.textContent = secs > 60
+      ? "Finished in " + Math.round(secs / 60) + " min " + (secs % 60) + "s."
+      : "Finished in " + secs + "s.";
+  }
+
+  function renderResults(job) {
+    current = job;
+    rList.innerHTML = "";
+    rTitle.textContent = plural(job.count, "structure") + " found";
+    rEmpty.hidden = job.count > 0;
+
+    job.smiles.forEach(function (smi) {
+      var li = document.createElement("li");
+      var code = document.createElement("code");
+      code.textContent = smi;
+      var btn = document.createElement("button");
+      btn.textContent = "Copy";
+      btn.addEventListener("click", function () {
+        copy(smi, btn, "Copy");
+      });
+      li.appendChild(code);
+      li.appendChild(btn);
+      rList.appendChild(li);
+    });
+
+    if (job.pages_with_errors && job.pages_with_errors.length) {
+      var items = job.pages_with_errors.map(function (pe) {
+        return "<li>Page " + pe.page + ": " + escapeHtml(pe.error) + "</li>";
+      }).join("");
+      pErrors.innerHTML =
+        "<strong>" + plural(job.pages_with_errors.length, "page") +
+        " failed and were skipped.</strong> The rest of the document was still processed." +
+        "<ul>" + items + "</ul>";
+      show(pErrors, true);
+    } else {
+      show(pErrors, false);
+    }
+
+    show(results, true);
+  }
+
+  function escapeHtml(s) {
+    var d = document.createElement("div");
+    d.textContent = String(s);
+    return d.innerHTML;
+  }
+
+  function copy(text, btn, label) {
+    var done = function () {
+      btn.textContent = "Copied";
+      setTimeout(function () { btn.textContent = label; }, 1200);
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text, done); });
+    } else {
+      fallbackCopy(text, done);
+    }
+  }
+
+  // clipboard API needs HTTPS or localhost; plain http://<host>:8000 falls back here
+  function fallbackCopy(text, done) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); done(); } catch (e) { /* ignore */ }
+    document.body.removeChild(ta);
+  }
+
+  // ---------- submit + poll ----------
+
+  function submit(file) {
+    if (busy || !file) return;
+    busy = true;
+    retries = 0;
+    drop.classList.add("busy");
+    show(errBox, false);
+    show(results, false);
+    show(pErrors, false);
+
+    sName.textContent = file.name;
+    sStat.textContent = "Uploading";
+    sNote.textContent = "";
+    sBar.classList.add("indeterminate");
+    sFill.style.width = "";
+    sFill.style.background = "";   // clear the red left by a previous failure
+    show(status, true);
+
+    var fd = new FormData();
+    fd.append("file", file);
+
+    fetch("/jobs", { method: "POST", body: fd })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (body) {
+          if (!res.ok) throw new Error(body.detail || ("Upload failed (" + res.status + ")"));
+          return body;
+        });
+      })
+      .then(function (job) { poll(job.id); })
+      .catch(function (e) { fail(e.message || "Could not reach the server."); });
+  }
+
+  function poll(id) {
+    fetch("/jobs/" + id)
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (body) {
+          if (!res.ok) {
+            var err = new Error(body.detail || ("Lost track of the job (" + res.status + ")"));
+            // 404 = the job is gone for good (expired, or the server restarted).
+            // Retrying will never bring it back, so don't loop on it.
+            err.fatal = res.status >= 400 && res.status < 500;
+            throw err;
+          }
+          return body;
+        });
+      })
+      .then(function (job) {
+        retries = 0;
+        renderStatus(job);
+        if (job.status === "done") {
+          renderResults(job);
+          finish();
+        } else if (job.status === "error") {
+          fail(job.error || "Processing failed.");
+        } else {
+          setTimeout(function () { poll(id); }, POLL_MS);
+        }
+      })
+      .catch(function (e) {
+        if (e.fatal) { fail(e.message); return; }
+        // a transient blip shouldn't kill the run — the work continues server-side
+        if (++retries > MAX_RETRIES) {
+          fail("Lost contact with the server. The document may still be processing — " +
+               "reload the page and try again in a few minutes.");
+          return;
+        }
+        sNote.textContent = "Connection hiccup, retrying…";
+        setTimeout(function () { poll(id); }, POLL_MS * 2);
+      });
+  }
+
+  // ---------- wiring ----------
+
+  drop.addEventListener("click", function () { picker.click(); });
+  drop.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); picker.click(); }
+  });
+  picker.addEventListener("change", function () {
+    submit(picker.files[0]);
+    picker.value = "";           // let the same file be re-submitted
+  });
+
+  ["dragenter", "dragover"].forEach(function (ev) {
+    drop.addEventListener(ev, function (e) {
+      e.preventDefault();
+      drop.classList.add("over");
+    });
+  });
+  ["dragleave", "drop"].forEach(function (ev) {
+    drop.addEventListener(ev, function (e) {
+      e.preventDefault();
+      drop.classList.remove("over");
+    });
+  });
+  drop.addEventListener("drop", function (e) {
+    if (e.dataTransfer.files.length) submit(e.dataTransfer.files[0]);
+  });
+  // dropping outside the zone shouldn't navigate away from the page
+  window.addEventListener("dragover", function (e) { e.preventDefault(); });
+  window.addEventListener("drop", function (e) { e.preventDefault(); });
+
+  document.getElementById("copy-all").addEventListener("click", function () {
+    if (current) copy(current.smiles.join("\n"), this, "Copy all");
+  });
+
+  document.getElementById("download").addEventListener("click", function () {
+    if (!current) return;
+    var payload = {
+      count: current.count,
+      smiles: current.smiles,
+      pages_with_errors: current.pages_with_errors
+    };
+    var blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = (current.filename || "results").replace(/\.[^.]+$/, "") + ".smiles.json";
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  window.addEventListener("beforeunload", function (e) {
+    if (busy) { e.preventDefault(); e.returnValue = ""; }
+  });
+})();
+</script>
+</body>
+</html>

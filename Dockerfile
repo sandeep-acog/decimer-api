@@ -13,6 +13,7 @@ RUN uv pip install --system --no-cache \
         fastapi "uvicorn[standard]" python-multipart pdf2image
 
 COPY main.py .
+COPY static ./static
 
 EXPOSE 8000
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
