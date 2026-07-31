@@ -8,19 +8,36 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+COPY constraints.txt .
+
+# TensorFlow goes in first, on its own. Installing it in the same command as
+# decimer-segmentation let the resolver satisfy that package's
+# `tensorflow<=2.15.1` cap with a different TF build and overwrite part of this
+# one, leaving compiled extensions and Python sources from two versions mixed in
+# site-packages. That mismatch is what produced the rotating AttributeErrors in
+# tf.saved_model.load ('FuncGraph' object has no attribute 'is_set',
+# EagerContextThreadLocalData, "Can not convert a FuncGraph into a Operation") —
+# same Dockerfile, different failure each rebuild.
+#
 # tensorflow[and-cuda] pulls the CUDA + cuDNN wheels that match the TF version.
 # Plain `tensorflow` has no CUDA and silently runs on CPU. Only the NVIDIA
 # driver + nvidia-container-toolkit need to exist on the host.
-#
-# The version is pinned because 2.15.1 — what decimer-segmentation's
-# `tensorflow<=2.15.1` cap otherwise resolves to — ships a compiled binary that
-# disagrees with its own Python sources, so importing DECIMER dies in
-# tf.saved_model.load with "'FuncGraph' object has no attribute 'is_set'".
-# 2.15.0.post1 is the release that fixed the `and-cuda` extra in 2.15.0.
-RUN uv pip install --system --no-cache \
-        decimer decimer-segmentation "numpy<2" \
-        "tensorflow[and-cuda]==2.15.0.post1" \
+RUN uv pip install --system --no-cache -c constraints.txt \
+        "tensorflow[and-cuda]==2.15.0.post1" "numpy<2"
+
+# Everything else, with TensorFlow and numpy held by the same constraints. A
+# transitive requirement that disagrees now fails the build loudly instead of
+# silently replacing files underneath the TensorFlow installed above.
+RUN uv pip install --system --no-cache -c constraints.txt \
+        decimer decimer-segmentation \
         fastapi "uvicorn[standard]" python-multipart pdf2image
+
+# Import DECIMER at build time. This is the exact step that has been failing at
+# container start: it downloads the SavedModels and runs tf.saved_model.load. Do
+# it here and a bad dependency set fails the build instead of the first request,
+# and the model files are baked into the image instead of fetched on every cold
+# start.
+RUN python -c "from DECIMER import predict_SMILES; print('DECIMER import OK')"
 
 COPY main.py .
 COPY static ./static

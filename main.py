@@ -4,14 +4,48 @@ from decimer_segmentation import segment_chemical_structures
 from DECIMER import predict_SMILES
 from pdf2image import convert_from_path, pdfinfo_from_path
 from pdf2image.exceptions import PDFPageCountError, PDFSyntaxError
-import tempfile, shutil, os, gc, logging, queue, threading, time, uuid
+import tempfile, shutil, os, gc, logging, queue, threading, time, uuid, sys
 import numpy as np
 
-logging.basicConfig(level=logging.INFO)
+# Configure this logger directly rather than via logging.basicConfig(): the
+# TensorFlow import above pulls in absl.logging, which attaches a handler to the
+# root logger, and basicConfig() is documented to do nothing when root already
+# has handlers. That left root at its default WARNING level and silently
+# swallowed every logger.info() below.
 logger = logging.getLogger("decimer-api")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    _handler = logging.StreamHandler(sys.stdout)
+    _handler.setFormatter(logging.Formatter(
+        "%(asctime)s [%(name)s] %(message)s", datefmt="%H:%M:%S"))
+    logger.addHandler(_handler)
+logger.propagate = False        # our own handler emits; don't double-print via root
 
 SUPPORTED = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
 DPI = 200
+
+# psutil is deliberately NOT a dependency. Adding anything to the Dockerfile's
+# install line re-resolves every unpinned package in it, and this image is
+# version-fragile (see the pinning note there). /proc/self/statm is what the
+# container actually uses; psutil is only picked up if it happens to be present.
+try:
+    import psutil
+    _proc = psutil.Process()
+except ImportError:
+    _proc = None
+
+
+def _rss_mb() -> float:
+    """Resident memory of this process in MB, or 0.0 if it can't be measured."""
+    if _proc is not None:
+        return _proc.memory_info().rss / (1024 * 1024)
+    try:
+        # Linux: field 2 of statm is the resident set size, in pages.
+        with open("/proc/self/statm") as f:
+            pages = int(f.read().split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+    except (OSError, ValueError, IndexError):
+        return 0.0
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -77,14 +111,23 @@ def _render_page(path: str, page_no: int):
     return pages[0]
 
 
-def _process(path: str, suffix: str, progress=_noop):
+def _process(path: str, suffix: str, progress=_noop, label: str = ""):
     """Extract SMILES from a saved file.
 
     `progress(**fields)` is called after each page so callers can report status.
     Per-page failures are collected rather than aborting the whole document.
+
+    Wall time and resident memory are logged per page and for the document as a
+    whole. Peak RSS is sampled at page boundaries, so it tracks what the process
+    settles at between pages rather than the true intra-page high-water mark.
     """
     results = []
     page_errors = []
+
+    tag = label or os.path.basename(path)
+    doc_t0 = time.perf_counter()
+    rss_start = _rss_mb()
+    rss_peak = rss_start
 
     if suffix == ".pdf":
         total = _pdf_page_count(path)
@@ -96,6 +139,8 @@ def _process(path: str, suffix: str, progress=_noop):
         # --- one page at a time; isolate per-page failures ---
         for i in range(1, total + 1):
             page_img = None
+            page_t0 = time.perf_counter()
+            found_before = len(results)
             try:
                 page_img = _render_page(path, i)
                 page_arr = np.array(page_img)[:, :, ::-1]  # RGB -> BGR
@@ -114,6 +159,13 @@ def _process(path: str, suffix: str, progress=_noop):
                     page_img.close()
                 del page_img
                 gc.collect()
+                rss = _rss_mb()                 # after gc, so it reflects what stuck
+                rss_peak = max(rss_peak, rss)
+                logger.info(
+                    f"[{tag}] page {i}/{total} | {time.perf_counter() - page_t0:.2f}s "
+                    f"| structures={len(results) - found_before} "
+                    f"| rss={rss:.1f}MB"
+                )
                 progress(stage="processing", page=i, total=total,
                          count=len(results))
     else:
@@ -124,7 +176,16 @@ def _process(path: str, suffix: str, progress=_noop):
         except Exception as e:
             logger.exception("Prediction failed on image")
             raise HTTPException(status_code=500, detail=f"Prediction failed: {e}")
+        rss_peak = max(rss_peak, _rss_mb())
         progress(stage="processing", page=1, total=1, count=len(results))
+
+    rss_end = _rss_mb()
+    logger.info(
+        f"[{tag}] DONE | {time.perf_counter() - doc_t0:.2f}s "
+        f"| structures={len(results)} | page_errors={len(page_errors)} "
+        f"| rss {rss_start:.1f} -> {rss_end:.1f}MB "
+        f"(delta {rss_end - rss_start:+.1f}, peak {rss_peak:.1f})"
+    )
 
     return results, page_errors
 
@@ -139,7 +200,7 @@ def predict(file: UploadFile):
     path = _save_upload(file, suffix)
 
     try:
-        results, page_errors = _process(path, suffix)
+        results, page_errors = _process(path, suffix, label=file.filename or "")
     except HTTPException:
         raise                       # already a clean HTTP error, pass through
     except Exception as e:
@@ -212,13 +273,15 @@ def _worker():
                 if job is None:              # evicted before it ever ran
                     continue
                 path, suffix = job["_path"], job["_suffix"]
+                label = job["filename"] or job_id
                 job["status"] = "running"
                 job["stage"] = "processing"
                 job["started_at"] = time.time()
 
             try:
                 results, page_errors = _process(
-                    path, suffix, progress=lambda **kw: _update(job_id, **kw)
+                    path, suffix, progress=lambda **kw: _update(job_id, **kw),
+                    label=label,
                 )
                 _update(job_id, status="done", stage="done",
                         count=len(results), smiles=results,

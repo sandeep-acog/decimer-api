@@ -1,0 +1,16 @@
+# Versions held fixed across every install step in the Dockerfile.
+#
+# These are constraints, not requirements: they don't install anything, they cap
+# what the resolver is allowed to pick — including for transitive dependencies.
+# That is the point. decimer-segmentation declares `tensorflow<=2.15.1`, which
+# 2.15.1 also satisfies, so without this file a rebuild can quietly resolve a
+# second TensorFlow over the first and leave a tree whose compiled
+# _pywrap_tfe.so and Python sources come from different versions.
+#
+# 2.15.0.post1 is the release that fixed the `and-cuda` extra in 2.15.0.
+# 2.15.1 must never be selected: it ships a binary that disagrees with its own
+# Python sources and dies in tf.saved_model.load.
+tensorflow==2.15.0.post1
+
+# TensorFlow 2.15 is not built against the numpy 2 ABI.
+numpy<2
