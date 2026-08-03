@@ -47,7 +47,14 @@ RUN uv pip install --system --no-cache -c constraints.txt \
 RUN python -c "from DECIMER import predict_SMILES; print('DECIMER import OK')"
 
 COPY main.py .
+COPY app ./app
 COPY static ./static
 
 EXPOSE 8000
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+# liveness only; /readyz is what reports whether the models finished loading
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"
+
+# one worker on purpose: the models are ~3 GB and a second copy would not fit
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

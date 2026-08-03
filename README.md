@@ -33,8 +33,24 @@ Everything else — Python, TensorFlow, poppler, the models — lives inside the
 
 ## Setup
 
-The project is `Dockerfile`, `main.py`, and `static/index.html` (the web page). Keep the
-`static/` folder next to `main.py` — the `Dockerfile` copies it into the image.
+Layout:
+
+```
+main.py              FastAPI app, error envelope, startup warmup
+app/config.py        every tunable, all environment-overridable
+app/uploads.py       validation + streaming to a temp file, size cap
+app/rendering.py     PDF page counting and one-page-at-a-time rasterizing
+app/recognition.py   the only module that knows about DECIMER's API surface
+app/confidence.py    geometric / arithmetic / weakest-token summaries
+app/pipeline.py      document -> pages -> structures; no HTTP, no threads
+app/concurrency.py   the single inference slot every entry point shares
+app/jobs.py          in-memory job queue, used only by the test page
+app/api.py           routes
+static/index.html    test page
+```
+
+`app/pipeline.py` is deliberately free of FastAPI and threading assumptions, so it can be
+moved into a supervised subprocess later without touching the extraction logic.
 
 ### 1. Build the image
 
@@ -42,7 +58,7 @@ The project is `Dockerfile`, `main.py`, and `static/index.html` (the web page). 
 docker build -t decimer-api .
 ```
 
-First build pulls 1.5~2.5 GB of dependencies (TensorFlow is the bulk) and takes a few minutes. Later builds that change only `main.py` are fast, because the dependency layer is cached.
+First build pulls 1.5~2.5 GB of dependencies (TensorFlow is the bulk) and takes a few minutes. Later builds that change only `main.py`, `app/` or `static/` are fast, because the dependency layer is cached.
 
 ### 2. Run the container
 
@@ -109,18 +125,152 @@ Open **http://localhost:8000/docs**. Expand `POST /predict`, click **Try it out*
 
 ```json
 {
-  "count": 2,
-  "smiles": [
-    "CC1=NC=C(C(=O)O)S1",
-    "CC(C)(C)OC(=O)NC1=C(C2=C(N=C1)SC(=N2)SC)Cl"
+  "status": "ok",
+  "document": { "filename": "paper.pdf", "kind": "pdf", "page_count": 12, "pages_processed": 12 },
+  "structure_count": 2,
+  "smiles": ["CC1=NC=C(C(=O)O)S1", "CC(C)(C)OC(=O)NC1=C(C2=C(N=C1)SC(=N2)SC)Cl"],
+  "pages": [
+    {
+      "page": 4,
+      "structure_count": 1,
+      "duration_ms": 8120,
+      "errors": [],
+      "structures": [
+        {
+          "page": 4,
+          "index": 0,
+          "smiles": "CC1=NC=C(C(=O)O)S1",
+          "confidence": {
+            "geometric_mean": 0.947,
+            "arithmetic_mean": 0.961,
+            "min_token": 0.612,
+            "min_token_index": 7,
+            "token_count": 18
+          },
+          "tokens": [{ "token": "C", "confidence": 0.998 }]
+        }
+      ]
+    }
   ],
-  "pages_with_errors": []
+  "errors": [],
+  "truncated": false,
+  "timed_out": false,
+  "duration_ms": 94210
 }
 ```
 
-- `count` — number of structures recognized across the whole document.
-- `smiles` — the SMILES strings, in page order.
-- `pages_with_errors` — any pages that failed individually (empty when everything worked). One bad page does **not** discard the rest of the document.
+Top level:
+
+- `status` — `ok` when nothing went wrong, `partial` when `errors` is non-empty. A `partial`
+  response still contains every structure that *was* read; it is not a failure.
+- `structure_count` / `smiles` — totals across the document, in page order. `smiles` is the
+  flat convenience list; `pages` is the authoritative, page-attributed version.
+- `pages` — only pages that were actually processed. Each carries its own `errors` and
+  `duration_ms`.
+- `errors` — every page error aggregated, so a caller can check one field. Each entry is
+  `{page, stage, message}` with `stage` one of `render`, `segment`, `predict`, `deadline`,
+  `limit`. `page` is `0` for document-level problems.
+- `truncated` — the document was longer than `DECIMER_MAX_PAGES` and the tail was skipped.
+- `timed_out` — the document budget ran out; processing stopped early and kept what it had.
+
+Per structure:
+
+- `page` is repeated inside each structure so a flattened list stays traceable.
+- `confidence` summarizes the per-token probabilities three ways. **`geometric_mean`** is the
+  principled sequence score — token probabilities averaged in log space, so long SMILES don't
+  underflow the way a raw product would. **`arithmetic_mean`** is the plain average.
+  **`min_token`** is the weakest link, and it is usually the one worth gating on: a single
+  uncertain ring junction or stereo bond can invalidate the whole string while the average
+  still looks healthy.
+- `tokens` is the full token-by-token breakdown. Pass `?include_tokens=false` to drop it when
+  you only need the summaries — on a structure-dense document it is most of the payload.
+
+### Error format
+
+Every non-2xx response uses one envelope:
+
+```json
+{ "error": { "code": "unsupported_file_type", "message": "unsupported file type '.docx'; ..." } }
+```
+
+| code | status | meaning |
+|---|---|---|
+| `unsupported_file_type` | 400 | extension not in the supported list |
+| `invalid_document` | 400 | empty upload, or a PDF/image poppler or PIL can't read |
+| `file_too_large` | 413 | over `DECIMER_MAX_UPLOAD_MB` |
+| `busy` | 429 | another document holds the inference slot; `Retry-After` is set |
+| `job_not_found` | 404 | job expired or the server restarted |
+| `model_unavailable` | 503 | models still loading, or the load failed |
+| `timeout` | 504 | deadline hit before any work completed |
+| `internal_error` | 500 | unexpected; the traceback is in the container log, not the response |
+
+Retry `busy`, `model_unavailable` and `internal_error`. Do not retry the 400s — the same file
+will fail the same way.
+
+### Health
+
+- `GET /healthz` — liveness. 200 as soon as the process is up; says nothing about the models.
+- `GET /readyz` — readiness. 503 until the models finish loading, then
+  `{"status": "ready", "busy": false}`. Gate your queue on this after a deploy.
+
+### Configuration
+
+All environment variables, with defaults:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DECIMER_DPI` | `200` | PDF rasterization resolution |
+| `DECIMER_MAX_UPLOAD_MB` | `100` | rejected with 413 above this |
+| `DECIMER_MAX_PAGES` | `200` | longer documents are truncated, not rejected |
+| `DECIMER_MAX_STRUCTURES_PER_PAGE` | `50` | guards against a page that segments into noise |
+| `DECIMER_DOCUMENT_TIMEOUT_S` | `1800` | whole-document budget |
+| `DECIMER_PAGE_TIMEOUT_S` | `300` | per-page budget, never outlives the document budget |
+| `DECIMER_SYNC_QUEUE_WAIT_S` | `0` | how long `/predict` waits for the slot before 429 |
+| `DECIMER_INCLUDE_TOKENS` | `true` | default for `include_tokens` |
+| `DECIMER_JOB_TTL_S` | `3600` | test-page job retention |
+| `DECIMER_MAX_JOBS` | `200` | test-page job cap |
+
+---
+
+## Consuming this from another service
+
+**Use `POST /predict`.** It is the integration contract; the job API exists for the test page.
+
+The reason is that `/predict` keeps this service **stateless**. Nothing is retained between
+requests, so a container restart can never strand work that your queue believes is still
+running, and scaling out is just more replicas behind a round-robin. If you drive it from a
+queue you already have — BullMQ, Celery, whatever — that queue owns retries, backoff and
+concurrency, and you avoid the classic failure of running two queues with two different ideas
+of what "in flight" means.
+
+Concretely, from a BullMQ worker:
+
+- **Worker `concurrency: 1` per replica.** The service enforces this anyway with a single
+  inference slot and will answer `429` if you exceed it, but matching it client-side means you
+  never waste an upload.
+- **A long `await` is fine.** BullMQ renews the job lock on a timer, and `await fetch(...)`
+  doesn't block the event loop, so a twenty-minute request stays healthy. Raise `lockDuration`
+  for headroom; don't do synchronous CPU work in the same handler.
+- **Set an explicit client timeout longer than `DECIMER_DOCUMENT_TIMEOUT_S`**, so the server's
+  own deadline fires first. A JSON error you can branch on beats a dropped socket that tells
+  you nothing.
+- **Go direct, container to container.** Long-request fragility is mostly a story about
+  proxies with 60-second idle defaults; if there's nothing in the middle, there's nothing to
+  time you out. If a proxy is unavoidable, raise its read timeout or switch that hop to the
+  job API.
+- **Branch on `status`, not just HTTP 200.** A `partial` response means some pages failed and
+  the rest succeeded — usually worth storing plus flagging, not retrying.
+
+Two approaches worth explicitly *not* taking:
+
+- **A container per file.** Starting a container per document reloads ~3 GB of weights every
+  time — 30–60s of pure startup before the first page is touched, and it throws away the
+  build-time model bake-in that exists precisely to avoid cold starts. Fine for a one-off
+  offline batch; wrong for a queue.
+- **A Python worker consuming the BullMQ queue directly.** It couples this service to Redis
+  and to BullMQ's internal job format across two languages, and Redis still isn't where large
+  PDFs go — so you need shared storage anyway and the queue solves nothing that HTTP didn't.
+  It also costs you the ability to reproduce a failure with `curl`.
 
 ---
 
@@ -141,13 +291,16 @@ but almost nothing between it and the server will. Typical idle timeouts:
 Every one of those timers measures *idle* time, and `POST /predict` sends nothing until it
 has finished — so a long document is minutes of dead air.
 
-Running the container directly (`-p 8000:8000`, no proxy) avoids most of this. But rather
-than depend on that, the web page uses a **job API** that never holds a connection open:
+Running the container directly (`-p 8000:8000`, no proxy) avoids all of this, which is why
+`/predict` is still the recommended contract for service-to-service calls — see
+[Consuming this from another service](#consuming-this-from-another-service).
+
+When a proxy is unavoidable, the **job API** never holds a connection open:
 
 ```
 POST /jobs            -> 202 {"id": "a1b2c3", "status": "queued", "queued_behind": 0}
 GET  /jobs/a1b2c3     -> {"status": "running", "page": 3, "total": 40, "count": 5}
-GET  /jobs/a1b2c3     -> {"status": "done", "count": 12, "smiles": [...], ...}
+GET  /jobs/a1b2c3     -> {"status": "done", "result": { ...the /predict response... }}
 ```
 
 Each request returns in milliseconds, so no timeout anywhere can fire. Use it from scripts too:
@@ -157,27 +310,34 @@ ID=$(curl -s -X POST -F "file=@yourfile.pdf" http://localhost:8000/jobs | jq -r 
 while :; do
   R=$(curl -s http://localhost:8000/jobs/$ID)
   S=$(echo "$R" | jq -r .status)
-  [ "$S" = done ] || [ "$S" = error ] && { echo "$R" | jq; break; }
+  [ "$S" = done ] || [ "$S" = error ] && { echo "$R" | jq .result; break; }
   echo "$R" | jq -r '"page \(.page)/\(.total // "?")"'
   sleep 2
 done
 ```
 
 Job fields: `status` (`queued` / `running` / `done` / `error`), `page` and `total` for
-progress, `count` for structures found so far, and `error` when something went wrong.
+progress, `count` for structures found so far, `result` holding the full `/predict` payload
+once done, and `error` / `error_code` when something went wrong.
 
 **Jobs are held in memory.** They're lost on container restart and kept for **one hour**
-after finishing (`JOB_TTL` in `main.py`), capped at 200 (`MAX_JOBS`). Download anything you
-need to keep. If you later need jobs to survive restarts, swap the `_jobs` dict for SQLite —
-the API shape doesn't have to change.
+after finishing (`DECIMER_JOB_TTL_S`), capped at 200 (`DECIMER_MAX_JOBS`). Download anything
+you need to keep. This is exactly why the job API is not the integration contract: on a
+restart, your queue would still believe work is in flight that no longer exists. If you do
+need jobs to survive restarts, swap the `_jobs` dict in `app/jobs.py` for SQLite — the API
+shape doesn't have to change.
 
 ### One document at a time
 
-A single background worker thread drains the queue, so submitting five files processes them
-one after another rather than all at once. This is deliberate: the models are ~3 GB resident
-and each in-flight page adds hundreds of MB, so concurrent documents would thrash swap and
-make everything slower (see [Memory](#memory)). The UI reports how many documents are ahead
-of yours while you wait.
+Every entry point shares a single inference slot (`app/concurrency.py`), so one document is in
+the models at a time no matter how the work arrived. This is deliberate: the models are ~3 GB
+resident and each in-flight page adds hundreds of MB, so concurrent documents would thrash
+swap and make everything slower (see [Memory](#memory)).
+
+The two entry points differ in what they do when the slot is taken. `POST /predict` fails fast
+with `429` and a `Retry-After` header, so a queue consumer can back off rather than pile up.
+The job worker waits its turn instead, and the UI reports how many documents are ahead of
+yours.
 
 ---
 
@@ -202,8 +362,8 @@ DECIMER is strong but can misread a bond, ring closure, or atom label — especi
 ### Duplicate structures
 If the same molecule is drawn more than once in a document (e.g. in a scheme and again in a table), it appears more than once in `smiles`. Deduplicate downstream if needed.
 
-### Non-chemistry documents return `count: 0`
-This is correct behavior, not a failure. A document with no chemical structures (a plain report, an invoice) yields `{"count": 0, "smiles": []}`.
+### Non-chemistry documents return `structure_count: 0`
+This is correct behavior, not a failure. A document with no chemical structures (a plain report, an invoice) yields `structure_count: 0`, `status: "ok"` and a `pages` entry per page with no structures in it.
 
 ### First request / first run is slow
 The first container run downloads ~1 GB of model weights. As long as you keep the `decimer-models` volume, you pay this only once. Deleting the volume forces a re-download.
@@ -218,20 +378,20 @@ Lines like `Could not find cuda drivers`, `Unable to register cuDNN/cuFFT/cuBLAS
 The models sit at roughly **3 GB** resident once loaded; a request adds several hundred MB on top. Give the container **at least 5–6 GB**.
 
 - **macOS:** `--memory` cannot exceed Docker Desktop's VM allocation (**Settings → Resources → Memory**). If you set `--memory=6g` but the VM is capped at 4 GB, the container is silently limited to ~4 GB and can be killed mid-request. Raise the VM memory to match.
-- **Symptom of running out:** memory pegged near 100% with CPU near 0% and heavy disk I/O — that's swap thrashing, not progress. The page-by-page processing in `main.py` is what prevents this on multi-page PDFs; do not revert to processing whole documents at once. In particular, `_render_page()` calls `convert_from_path(..., first_page=i, last_page=i)` on purpose — the bare `convert_from_path(path)` form renders **every page into RAM at once** before the loop even starts, which is what OOMs long PDFs.
+- **Symptom of running out:** memory pegged near 100% with CPU near 0% and heavy disk I/O — that's swap thrashing, not progress. The page-by-page loop in `app/pipeline.py` is what prevents this on multi-page PDFs; do not revert to processing whole documents at once. In particular, `render_page()` in `app/rendering.py` calls `convert_from_path(..., first_page=i, last_page=i)` on purpose — the bare `convert_from_path(path)` form renders **every page into RAM at once** before the loop even starts, which is what OOMs long PDFs.
 - Running multiple server workers multiplies the model memory per worker. One worker is the safe default.
 
 ### `def` vs `async def`
 The handlers are plain `def` on purpose. FastAPI runs them in a threadpool, so the blocking TensorFlow call doesn't freeze the server. Changing them to `async def` would run them on the event loop and freeze every other request — including the `GET /jobs/{id}` polls the web page depends on. Leave them as `def`.
 
 ### Web page not loading
-`GET /` returns a 404 with `UI not found` if `static/index.html` isn't sitting next to `main.py`. Check that the `Dockerfile` still has `COPY static ./static`, and that you rebuilt the image after adding it.
+`GET /` returns a 404 with `static/index.html is missing` if the file isn't sitting next to `main.py`. Check that the `Dockerfile` still has `COPY static ./static` and `COPY app ./app`, and that you rebuilt the image after adding it.
 
 ---
 
 ## Architecture / deployment notes
 
-- Pinned to **TensorFlow 2.14.0** (what the DECIMER stack resolves to). This requires **numpy < 2** — numpy 2.x causes an ABI crash on import. The `Dockerfile` pins this explicitly.
+- Pinned to **TensorFlow 2.15.0.post1** via `constraints.txt`, installed on its own line before anything else. This is load-bearing: `decimer-segmentation` declares `tensorflow<=2.15.1`, and letting the resolver see that cap in the same command as the TensorFlow install lets it place a second TF over the first, leaving compiled extensions and Python sources from two versions mixed in `site-packages`. The symptom is rotating `AttributeError`s out of `tf.saved_model.load` — same Dockerfile, different failure each rebuild. TF 2.15 also isn't built against the numpy 2 ABI, hence `numpy<2`. **Adding a package to that install line re-resolves everything on it**; add new dependencies on a separate `uv pip install` line.
 - Build for the architecture you deploy to. If your server is x86_64 Linux, build with `--platform linux/amd64`. Don't build an ARM image locally and ship it to an x86 host.
 - On a normal Linux server (8–16 GB RAM, no Docker Desktop VM overhead), the memory constraints above are far less tight than on a laptop.
 
@@ -249,11 +409,23 @@ docker run -d -p 8000:8000 -v decimer-models:/root/.data --memory=5g decimer-api
 # logs
 docker logs -f <name>
 
+# is it up / are the models loaded
+curl http://localhost:8000/healthz
+curl http://localhost:8000/readyz
+
 # web page
 open http://localhost:8000/
 
 # test (blocks until done)
 curl -X POST -F "file=@yourfile.pdf" http://localhost:8000/predict
+
+# same, without the per-token breakdown
+curl -X POST -F "file=@yourfile.pdf" "http://localhost:8000/predict?include_tokens=false"
+
+# structures grouped by page
+curl -s -X POST -F "file=@yourfile.pdf" http://localhost:8000/predict \
+  | jq '.pages[] | select(.structure_count > 0)
+        | {page, smiles: [.structures[] | {smiles, weakest: .confidence.min_token}]}'
 
 # test (returns immediately, then poll)
 curl -X POST -F "file=@yourfile.pdf" http://localhost:8000/jobs

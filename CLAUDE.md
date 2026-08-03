@@ -33,3 +33,8 @@ If any token prediction is uncertain (e.g., a questionable ring junction or bond
 
 
 The web page is for quick testing . 
+
+
+We need to improve the code structure and qulaity and simplicity and make it robust for real usage in production work so it won't break during processing and if something goes wrong it return proper error rather then stucking in infinite processing loop . Since our typescript project with bull  will consume this , we need to prepare this for usage . 
+
+And also suggest what approch would we better if this is being consumed by another project for best optimization and robust usage . Which approch will be best .
