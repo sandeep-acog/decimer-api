@@ -19,11 +19,18 @@ COPY constraints.txt .
 # EagerContextThreadLocalData, "Can not convert a FuncGraph into a Operation") —
 # same Dockerfile, different failure each rebuild.
 #
-# tensorflow[and-cuda] pulls the CUDA + cuDNN wheels that match the TF version.
-# Plain `tensorflow` has no CUDA and silently runs on CPU. Only the NVIDIA
-# driver + nvidia-container-toolkit need to exist on the host.
+# CPU-ONLY FOR NOW. Plain `tensorflow` has no CUDA and runs on CPU. This also
+# drops the ~2 GB of nvidia-* wheels from the image.
 RUN uv pip install --system --no-cache -c constraints.txt \
-        "tensorflow[and-cuda]==2.15.0.post1" "numpy<2"
+        "tensorflow==2.15.0.post1" "numpy<2"
+
+# To go back to GPU: swap the line above for the one below and restore
+# `--gpus` in decimer.sh. tensorflow[and-cuda] pulls the CUDA + cuDNN wheels
+# that match the TF version; without the extra, TF falls back to CPU silently
+# even when --gpus succeeds. Only the NVIDIA driver + nvidia-container-toolkit
+# need to exist on the host.
+# RUN uv pip install --system --no-cache -c constraints.txt \
+#         "tensorflow[and-cuda]==2.15.0.post1" "numpy<2"
 
 # Everything else, with TensorFlow and numpy held by the same constraints. A
 # transitive requirement that disagrees now fails the build loudly instead of
