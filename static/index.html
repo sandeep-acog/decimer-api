@@ -379,6 +379,11 @@
     return box;
   }
 
+  // top-left corner and size, in page-image pixels
+  function bbox(b) {
+    return "at " + b.x1 + "," + b.y1 + " · " + (b.x2 - b.x1) + "×" + (b.y2 - b.y1) + "px";
+  }
+
   function renderStructure(s) {
     var wrap = node("div", "structure");
     var head = node("div", "structure-head");
@@ -389,7 +394,9 @@
     head.appendChild(btn);
     wrap.appendChild(head);
 
-    wrap.appendChild(renderConfidence(s.confidence));
+    var conf = renderConfidence(s.confidence);
+    if (s.bbox) conf.appendChild(node("span", "", bbox(s.bbox)));
+    wrap.appendChild(conf);
     if (s.tokens && s.tokens.length) wrap.appendChild(renderTokens(s.tokens));
     return wrap;
   }

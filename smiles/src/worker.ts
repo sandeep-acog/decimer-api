@@ -34,6 +34,10 @@ async function process(job: Job<SmilesJob>): Promise<unknown> {
       `[${pages.join(", ")}] in ${seconds}s -> ${out}`,
   );
 
+  // no boxes at all usually means the service's segmenter predates return_bboxes
+  const noBox = result.pages.flatMap((p) => p.structures).filter((s) => !s.bbox).length;
+  if (noBox > 0) log.warn(`${name}: ${noBox} structures came back without a bounding box`);
+
   // partial means some pages failed and the rest succeeded — worth flagging,
   // not worth retrying
   if (result.status === "partial") {

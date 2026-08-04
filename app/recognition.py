@@ -3,6 +3,7 @@
 Everything version-specific about those libraries is contained here. The imports
 are deferred because they load ~3 GB of TensorFlow SavedModels as a side effect.
 """
+import inspect
 import threading
 from typing import Any
 
@@ -13,11 +14,12 @@ _load_lock = threading.Lock()
 _segment_fn: Any = None
 _predict_fn: Any = None
 _load_error: str | None = None
+_supports_bboxes = False
 
 
 def load() -> None:
     """Import the libraries, loading their models. Safe to call repeatedly."""
-    global _segment_fn, _predict_fn, _load_error
+    global _segment_fn, _predict_fn, _load_error, _supports_bboxes
 
     with _load_lock:
         if _predict_fn is not None:
@@ -32,8 +34,17 @@ def load() -> None:
 
         _segment_fn = segment_chemical_structures
         _predict_fn = predict_SMILES
+        _supports_bboxes = _has_bbox_support(segment_chemical_structures)
         _load_error = None
-        logger.info("models loaded")
+        logger.info(f"models loaded (bounding boxes: {_supports_bboxes})")
+
+
+def _has_bbox_support(fn: Any) -> bool:
+    """Older segmenter builds have no return_bboxes; ask before passing it."""
+    try:
+        return "return_bboxes" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def is_ready() -> bool:
@@ -44,11 +55,45 @@ def load_error() -> str | None:
     return _load_error
 
 
-def segment(page_bgr) -> list[Any]:
-    """Crop every chemical structure found on a page image."""
+def segment(page_bgr) -> tuple[list[Any], list[dict[str, int]] | None]:
+    """Crop every chemical structure on a page, with each crop's box.
+
+    Boxes are None when this build can't supply them or returned them in a shape
+    we can't trust; the crops themselves are unaffected either way.
+    """
     load()
-    segments = _segment_fn(page_bgr, expand=True)
-    return list(segments) if segments is not None else []
+    if not _supports_bboxes:
+        return _as_list(_segment_fn(page_bgr, expand=True)), None
+
+    segments, raw = _segment_fn(page_bgr, expand=True, return_bboxes=True)
+    crops = _as_list(segments)
+    return crops, _boxes(raw, len(crops))
+
+
+def _as_list(value: Any) -> list[Any]:
+    return list(value) if value is not None else []
+
+
+def _boxes(raw: Any, expected: int) -> list[dict[str, int]] | None:
+    """Swap the segmenter's (y0, x0, y1, x1) into named pixel coordinates.
+
+    Boxes track the expanded masks, so they match the crops we return. A count
+    mismatch means we can no longer say which box belongs to which structure —
+    drop them all rather than label a structure with someone else's location.
+    """
+    boxes = _as_list(raw)
+    if len(boxes) != expected:
+        logger.warning(f"{len(boxes)} boxes for {expected} structures; dropping boxes")
+        return None
+
+    try:
+        return [
+            {"x1": int(x0), "y1": int(y0), "x2": int(x1), "y2": int(y1)}
+            for y0, x0, y1, x1 in boxes
+        ]
+    except (TypeError, ValueError):
+        logger.warning("unexpected bbox format from DECIMER-Segmentation; dropping boxes")
+        return None
 
 
 def predict(image) -> tuple[str, list[tuple[str, float]]]:

@@ -12,6 +12,7 @@ from typing import Any
 from . import confidence, recognition, rendering
 from .config import (
     DOCUMENT_TIMEOUT_S,
+    DPI,
     INCLUDE_TOKENS,
     MAX_PAGES,
     MAX_STRUCTURES_PER_PAGE,
@@ -129,6 +130,7 @@ def process_document(
             "kind": "pdf" if is_pdf else "image",
             "page_count": page_count,
             "pages_processed": len(pages),
+            "dpi": DPI if is_pdf else None,  # what bbox pixels are measured in
         },
         "structure_count": found,
         "smiles": [s["smiles"] for p in pages for s in p["structures"]],
@@ -158,11 +160,13 @@ def _process_page(
         logger.warning(f"page {page_no} could not be rendered: {e}")
         return _page(page_no, structures, [_error(page_no, "render", e)], started)
 
+    height, width = int(image.shape[0]), int(image.shape[1])
+
     try:
-        crops = recognition.segment(image)
+        crops, boxes = recognition.segment(image)
     except Exception as e:
         logger.warning(f"page {page_no} segmentation failed: {e}")
-        crops = []
+        crops, boxes = [], None
         errors.append(_error(page_no, "segment", e))
     finally:
         del image
@@ -173,6 +177,8 @@ def _process_page(
                    f"{len(crops)} structures detected; only the first {MAX_STRUCTURES_PER_PAGE} were read")
         )
         crops = crops[:MAX_STRUCTURES_PER_PAGE]
+        if boxes is not None:
+            boxes = boxes[:MAX_STRUCTURES_PER_PAGE]  # stay aligned with the crops
 
     for index, crop in enumerate(crops):
         if budget.expired():
@@ -194,17 +200,27 @@ def _process_page(
             "page": page_no,
             "index": index,
             "smiles": smiles,
+            "bbox": boxes[index] if boxes is not None else None,
             "confidence": confidence.summarize([p for _, p in tokens]),
             "tokens": ([{"token": t, "confidence": p} for t, p in tokens]
                        if include_tokens else None),
         })
 
-    return _page(page_no, structures, errors, started)
+    return _page(page_no, structures, errors, started, width, height)
 
 
-def _page(page_no: int, structures: list, errors: list, started: float) -> dict[str, Any]:
+def _page(
+    page_no: int,
+    structures: list,
+    errors: list,
+    started: float,
+    width: int | None = None,
+    height: int | None = None,
+) -> dict[str, Any]:
     return {
         "page": page_no,
+        "width": width,  # bbox coordinates are in these pixels
+        "height": height,
         "structure_count": len(structures),
         "structures": structures,
         "errors": errors,

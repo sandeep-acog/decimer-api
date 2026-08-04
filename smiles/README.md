@@ -35,7 +35,7 @@ independently — that's the shape the real project will have.
 ```
 input/      drop files here
 processed/  moved here once the response has been written
-output/     <name>.smiles.json per file, plus summary.jsonl
+output/     <name>.smiles.json and <name>.structures.txt per file, plus summary.jsonl
 ```
 
 A file leaves `input/` only after its result is safely on disk, so an interrupted run never
@@ -52,7 +52,25 @@ suffix rather than overwriting it.
 ## Output
 
 `output/<name>.smiles.json` holds the complete response, page-attributed, with per-token
-confidences. `output/summary.jsonl` gets one line per file for quick scanning:
+confidences and a bounding box per structure.
+
+`output/<name>.structures.txt` is the same thing made readable — one line per structure, for
+checking a document by eye without scrolling the JSON:
+
+```
+paper.pdf — 3 structures across 12/12 pages
+bbox coordinates are 200 DPI page pixels, origin top-left
+
+page 4 (1700×2200px)
+  #0   [412,208 339×181]        gm=0.981 min=0.842      CC(=O)Oc1ccccc1C(=O)O
+  #1   [980,214 302×176]        gm=0.774 min=0.310      CN1C=NC2=C1C(=O)N(C)C(=O)N2C
+```
+
+`[x,y w×h]` is the top-left corner and the size, in the page pixels given on the `page` line
+above it. `[no bbox]` means the service could not supply a location — if every structure shows
+that, the deployed segmenter is too old for `return_bboxes` and the worker logs a warning.
+
+`output/summary.jsonl` gets one line per file for quick scanning:
 
 ```json
 {"file":"paper.pdf","status":"ok","structure_count":7,"pages_with_structures":[4,9,12],

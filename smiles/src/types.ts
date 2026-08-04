@@ -15,10 +15,23 @@ export interface ConfidenceSummary {
   token_count: number;
 }
 
+/**
+ * Position on the page image, in pixels, origin top-left. Only meaningful
+ * against that page's width/height.
+ */
+export interface BoundingBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
 export interface Structure {
   page: number;
   index: number;
   smiles: string;
+  /** null when the segmenter could not supply a location. */
+  bbox: BoundingBox | null;
   confidence: ConfidenceSummary;
   /** null when the request passed include_tokens=false. */
   tokens: TokenConfidence[] | null;
@@ -33,6 +46,9 @@ export interface PageError {
 
 export interface PageResult {
   page: number;
+  /** Page image size in pixels — the frame bbox coordinates refer to. */
+  width: number | null;
+  height: number | null;
   structure_count: number;
   structures: Structure[];
   errors: PageError[];
@@ -44,6 +60,8 @@ export interface DocumentInfo {
   kind: "pdf" | "image";
   page_count: number;
   pages_processed: number;
+  /** Resolution PDF pages were rendered at. null for images. */
+  dpi: number | null;
 }
 
 export interface PredictResponse {

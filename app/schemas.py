@@ -21,10 +21,26 @@ class ConfidenceSummary(BaseModel):
     token_count: int = 0
 
 
+class BoundingBox(BaseModel):
+    """Where the structure sits on the page, in page-image pixels.
+
+    Origin is the top-left corner: x runs right, y runs down. Coordinates are
+    only meaningful against that page's width and height.
+    """
+
+    x1: int = Field(description="Left edge.")
+    y1: int = Field(description="Top edge.")
+    x2: int = Field(description="Right edge.")
+    y2: int = Field(description="Bottom edge.")
+
+
 class Structure(BaseModel):
     page: int
     index: int = Field(description="Position within the page, in detection order.")
     smiles: str
+    bbox: BoundingBox | None = Field(
+        default=None, description="Null if the segmenter could not supply a location."
+    )
     confidence: ConfidenceSummary
     tokens: list[TokenConfidence] | None = Field(
         default=None, description="Omitted when include_tokens=false."
@@ -39,6 +55,10 @@ class PageError(BaseModel):
 
 class PageResult(BaseModel):
     page: int
+    width: int | None = Field(
+        default=None, description="Page image width in pixels; the frame bbox refers to."
+    )
+    height: int | None = Field(default=None, description="Page image height in pixels.")
     structure_count: int
     structures: list[Structure] = Field(default_factory=list)
     errors: list[PageError] = Field(default_factory=list)
@@ -50,6 +70,9 @@ class DocumentInfo(BaseModel):
     kind: str = Field(description="pdf | image")
     page_count: int
     pages_processed: int
+    dpi: int | None = Field(
+        default=None, description="Resolution PDF pages were rendered at. Null for images."
+    )
 
 
 class PredictResponse(BaseModel):

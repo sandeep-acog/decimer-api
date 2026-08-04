@@ -31,7 +31,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="DECIMER SMILES API",
     description="Chemical structure images to SMILES, with per-token confidence.",
-    version="2.0.0",
+    version="2.1.0",
     lifespan=lifespan,
 )
 app.include_router(router)
