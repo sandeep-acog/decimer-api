@@ -3,7 +3,7 @@
 A small FastAPI service that extracts chemical structures from PDFs and images and returns their **SMILES** strings. It wraps two tools from the [DECIMER](https://decimer.ai) project:
 
 - **DECIMER-Segmentation** — finds and crops chemical-structure depictions on a page (Mask R-CNN).
-- **DECIMER** — converts each cropped structure image into a SMILES string (EfficientNet-V2 + Transformer).
+- **DECIMER** — converts each cropped structure image into a SMILES string (EfficientNetV2-M encoder + Transformer decoder).
 
 You send a file, it returns the SMILES for every structure found.
 
@@ -36,17 +36,21 @@ Everything else — Python, TensorFlow, poppler, the models — lives inside the
 Layout:
 
 ```
-main.py              FastAPI app, error envelope, startup warmup
-app/config.py        every tunable, all environment-overridable
-app/uploads.py       validation + streaming to a temp file, size cap
-app/rendering.py     PDF page counting and one-page-at-a-time rasterizing
-app/recognition.py   the only module that knows about DECIMER's API surface
-app/confidence.py    geometric / arithmetic / weakest-token summaries
-app/pipeline.py      document -> pages -> structures; no HTTP, no threads
-app/concurrency.py   the single inference slot every entry point shares
-app/jobs.py          in-memory job queue, used only by the test page
-app/api.py           routes
-static/index.html    test page
+main.py                FastAPI app, error envelope, startup warmup
+app/config.py          every tunable, all environment-overridable
+app/uploads.py         validation + streaming to a temp file, size cap
+app/rendering.py       PDF page counting and one-page-at-a-time rasterizing
+app/recognition.py     the only module that knows about DECIMER's API surface
+app/confidence.py      geometric / arithmetic / weakest-token summaries
+app/pipeline.py        document -> pages -> structures; no HTTP, no threads
+app/concurrency.py     the single inference slot every entry point shares
+app/deadline.py        document and page budgets, checked between units of work
+app/jobs.py            in-memory job queue, used only by the test page
+app/errors.py          domain errors, each carrying its HTTP status and code
+app/schemas.py         response models; these generate /openapi.json
+app/logging_setup.py   logger configuration
+app/api.py             routes
+static/index.html      test page
 ```
 
 `app/pipeline.py` is deliberately free of FastAPI and threading assumptions, so it can be
@@ -58,17 +62,28 @@ moved into a supervised subprocess later without touching the extraction logic.
 docker build -t decimer-api .
 ```
 
-First build pulls 1.5~2.5 GB of dependencies (TensorFlow is the bulk) and takes a few minutes. Later builds that change only `main.py`, `app/` or `static/` are fast, because the dependency layer is cached.
+First build pulls 1.5~2.5 GB of dependencies (TensorFlow is the bulk) **and downloads ~830 MB of
+model weights**, so expect several minutes. Later builds that change only `main.py`, `app/` or
+`static/` are fast, because the dependency and model layers are cached.
+
+**The build needs internet. The container does not** — see [Models are baked into the
+image](#models-are-baked-into-the-image). If your deployment host can't reach PyPI and Zenodo,
+build on a machine that can and ship the image:
+
+```bash
+docker save decimer-api | gzip > decimer-api.tar.gz   # on the build machine
+gunzip -c decimer-api.tar.gz | docker load            # on the target host
+```
 
 ### 2. Run the container
 
 ```bash
-docker run -d -p 8000:8000 -v decimer-models:/root/.data --memory=5g decimer-api
+docker run -d -p 8000:8000 --memory=5g decimer-api
 ```
 
 - `-d` runs it in the background so you get your terminal back.
-- `-v decimer-models:/root/.data` is a named volume that caches the model weights (~1 GB). This means the models download **once** and survive restarts.
 - `--memory=5g` caps container memory. See [Memory](#memory) below — on macOS this is also bounded by Docker Desktop's VM size.
+- **No model volume.** The weights are inside the image. If you have a `decimer-models` volume left over from an older version, delete it (`docker volume rm decimer-models`) — mounting it over `/root/.data` does nothing now, and older docs told you to.
 
 ### 3. Wait for it to be ready
 
@@ -77,21 +92,17 @@ docker ps                 # get the container name
 docker logs -f <name>     # watch startup
 ```
 
-**On the very first run**, the logs will show the models downloading:
-
-```
-Downloading trained model to /root/.data/DECIMER-V2
-... done downloading trained model!
-```
-
-Wait for these two lines, which mean it's ready:
+Startup loads ~3 GB of weights from disk in a background thread, which takes roughly 30–60 s.
+Nothing is downloaded. Wait for these lines:
 
 ```
 INFO:     Application startup complete.
 INFO:     Uvicorn running on http://0.0.0.0:8000
+decimer-api  models loaded (bounding boxes: True)
 ```
 
-On later runs the download is skipped (weights are cached in the volume).
+The port binds before the models finish, so a 200 from `/healthz` does **not** mean it can work
+yet. `GET /readyz` is the one to gate on.
 
 ---
 
@@ -126,12 +137,17 @@ Open **http://localhost:8000/docs**. Expand `POST /predict`, click **Try it out*
 ```json
 {
   "status": "ok",
-  "document": { "filename": "paper.pdf", "kind": "pdf", "page_count": 12, "pages_processed": 12 },
+  "document": {
+    "filename": "paper.pdf", "kind": "pdf",
+    "page_count": 12, "pages_processed": 12, "dpi": 200
+  },
   "structure_count": 2,
   "smiles": ["CC1=NC=C(C(=O)O)S1", "CC(C)(C)OC(=O)NC1=C(C2=C(N=C1)SC(=N2)SC)Cl"],
   "pages": [
     {
       "page": 4,
+      "width": 1700,
+      "height": 2200,
       "structure_count": 1,
       "duration_ms": 8120,
       "errors": [],
@@ -140,6 +156,7 @@ Open **http://localhost:8000/docs**. Expand `POST /predict`, click **Try it out*
           "page": 4,
           "index": 0,
           "smiles": "CC1=NC=C(C(=O)O)S1",
+          "bbox": { "x1": 412, "y1": 208, "x2": 751, "y2": 389 },
           "confidence": {
             "geometric_mean": 0.947,
             "arithmetic_mean": 0.961,
@@ -165,8 +182,11 @@ Top level:
   response still contains every structure that *was* read; it is not a failure.
 - `structure_count` / `smiles` — totals across the document, in page order. `smiles` is the
   flat convenience list; `pages` is the authoritative, page-attributed version.
-- `pages` — only pages that were actually processed. Each carries its own `errors` and
-  `duration_ms`.
+- `document.dpi` — the resolution PDF pages were rasterized at, and therefore the scale `bbox`
+  coordinates are in. `null` for image uploads, which are used at their native size.
+- `pages` — only pages that were actually processed. Each carries its own `errors`,
+  `duration_ms`, and `width`/`height` in pixels (the frame `bbox` refers to; `null` if the page
+  could not be rendered).
 - `errors` — every page error aggregated, so a caller can check one field. Each entry is
   `{page, stage, message}` with `stage` one of `render`, `segment`, `predict`, `deadline`,
   `limit`. `page` is `0` for document-level problems.
@@ -176,6 +196,13 @@ Top level:
 Per structure:
 
 - `page` is repeated inside each structure so a flattened list stays traceable.
+- `bbox` is where the structure sits on the page, in that page's pixels, origin at the **top-left**
+  with x running right and y running down. Enough to draw a highlight over a re-rendered page or
+  point a reviewer at the right molecule. It is `null` — never absent — when the segmenter could
+  not supply a location, so you only branch on one thing. Boxes come from the *expanded* masks, so
+  they sit slightly outside the drawing rather than clipping it. If every structure in a document
+  has `bbox: null`, the deployed segmentation package predates `return_bboxes`; the container logs
+  `models loaded (bounding boxes: False)` at startup in that case.
 - `confidence` summarizes the per-token probabilities three ways. **`geometric_mean`** is the
   principled sequence score — token probabilities averaged in log space, so long SMILES don't
   underflow the way a raw product would. **`arithmetic_mean`** is the plain average.
@@ -229,6 +256,7 @@ All environment variables, with defaults:
 | `DECIMER_INCLUDE_TOKENS` | `true` | default for `include_tokens` |
 | `DECIMER_JOB_TTL_S` | `3600` | test-page job retention |
 | `DECIMER_MAX_JOBS` | `200` | test-page job cap |
+| `PYSTOW_HOME` | `/opt/models` | where the baked model weights live; set by the Dockerfile. Changing it at runtime points the service at an empty directory and startup fails with `model_unavailable`. |
 
 ---
 
@@ -354,6 +382,39 @@ Any other extension is rejected with a `400` error.
 
 ---
 
+## Models are baked into the image
+
+All three weight files live inside the image. A running container makes **no outbound network
+requests at all**, which matters on hosts where internet access needs an approved exception: a
+blocked download does not fail quickly, it hangs on a dead socket until TCP gives up.
+
+| File | Size |
+|---|---|
+| DECIMER V2 (printed structures) | 285 MB |
+| DECIMER hand-drawn model | 285 MB |
+| `mask_rcnn_molecule.h5` (segmentation) | 260 MB |
+
+The hand-drawn model is downloaded and loaded into memory even though this service never uses it —
+`DECIMER/decimer.py` loads both at import, and there is no flag to skip one. It is part of why the
+process sits near 3 GB.
+
+**How they get there.** Both libraries download at *import* time, not on first use, so the
+Dockerfile simply imports them during the build and the files land on disk. `ENV PYSTOW_HOME=/opt/models`
+pins the location; without it pystow uses `$HOME/.data`, which would move if the container ever ran
+as a non-root user. A verification step then fails the build if any file is missing, so an image
+that would try to download at runtime cannot ship.
+
+**Startup checks before it loads.** `app/recognition.py` verifies the three files exist before
+importing anything, and raises `model_unavailable` naming the missing paths if not. Without that
+check a missing model becomes a hang instead of an error.
+
+**Don't mount a model volume.** Docker seeds a named volume from the image only while the volume is
+empty, so a pre-existing one silently shadows the baked-in weights. If you upgrade the
+`decimer-segmentation` package, rebuild the image — do not try to refresh weights in place, since
+the segmentation loader only checks whether the file exists, never whether it's current.
+
+---
+
 ## Nuances and known issues
 
 ### Recognition is good, not perfect
@@ -365,11 +426,13 @@ If the same molecule is drawn more than once in a document (e.g. in a scheme and
 ### Non-chemistry documents return `structure_count: 0`
 This is correct behavior, not a failure. A document with no chemical structures (a plain report, an invoice) yields `structure_count: 0`, `status: "ok"` and a `pages` entry per page with no structures in it.
 
-### First request / first run is slow
-The first container run downloads ~1 GB of model weights. As long as you keep the `decimer-models` volume, you pay this only once. Deleting the volume forces a re-download.
+### Startup is slow, but nothing is downloaded
+Every run loads ~3 GB of weights from disk into memory, which takes roughly 30–60 s. The port binds
+first, so gate on `/readyz` rather than assuming a reachable port means a working service.
 
-### Zenodo / model-download timeouts
-The weights are hosted on Zenodo and Google Cloud Storage. Zenodo occasionally returns `504 Gateway Time-out` when busy. If a request fails with a download error, **retry** — it's usually transient. For a deployment that must never depend on Zenodo at runtime, bake the weights into the image instead of downloading them lazily.
+### Zenodo timeouts affect the build, not the container
+The weights are hosted on Zenodo, which occasionally returns `504 Gateway Time-out` when busy. That
+can now only fail a `docker build` — retry it. A running container never contacts Zenodo.
 
 ### GPU warnings in the logs are harmless
 Lines like `Could not find cuda drivers`, `Unable to register cuDNN/cuFFT/cuBLAS factory`, and `Could not find TensorRT` are just TensorFlow noticing there's no GPU and running on CPU. They are informational, not errors.
@@ -393,6 +456,7 @@ The handlers are plain `def` on purpose. FastAPI runs them in a threadpool, so t
 
 - Pinned to **TensorFlow 2.15.0.post1** via `constraints.txt`, installed on its own line before anything else. This is load-bearing: `decimer-segmentation` declares `tensorflow<=2.15.1`, and letting the resolver see that cap in the same command as the TensorFlow install lets it place a second TF over the first, leaving compiled extensions and Python sources from two versions mixed in `site-packages`. The symptom is rotating `AttributeError`s out of `tf.saved_model.load` — same Dockerfile, different failure each rebuild. TF 2.15 also isn't built against the numpy 2 ABI, hence `numpy<2`. **Adding a package to that install line re-resolves everything on it**; add new dependencies on a separate `uv pip install` line.
 - Build for the architecture you deploy to. If your server is x86_64 Linux, build with `--platform linux/amd64`. Don't build an ARM image locally and ship it to an x86 host.
+- The image is large, because the weights are inside it rather than in a volume. That is a deliberate trade: a bigger artefact to move once, in exchange for a container that starts with no network dependency and no cold-start download.
 - On a normal Linux server (8–16 GB RAM, no Docker Desktop VM overhead), the memory constraints above are far less tight than on a laptop.
 
 ---
@@ -403,8 +467,8 @@ The handlers are plain `def` on purpose. FastAPI runs them in a threadpool, so t
 # build
 docker build -t decimer-api .
 
-# run
-docker run -d -p 8000:8000 -v decimer-models:/root/.data --memory=5g decimer-api
+# run (no model volume — the weights are inside the image)
+docker run -d -p 8000:8000 --memory=5g decimer-api
 
 # logs
 docker logs -f <name>
@@ -422,10 +486,12 @@ curl -X POST -F "file=@yourfile.pdf" http://localhost:8000/predict
 # same, without the per-token breakdown
 curl -X POST -F "file=@yourfile.pdf" "http://localhost:8000/predict?include_tokens=false"
 
-# structures grouped by page
+# structures grouped by page, with location and weakest token
 curl -s -X POST -F "file=@yourfile.pdf" http://localhost:8000/predict \
   | jq '.pages[] | select(.structure_count > 0)
-        | {page, smiles: [.structures[] | {smiles, weakest: .confidence.min_token}]}'
+        | {page, size: "\(.width)x\(.height)",
+           smiles: [.structures[]
+                    | {smiles, bbox, weakest: .confidence.min_token}]}'
 
 # test (returns immediately, then poll)
 curl -X POST -F "file=@yourfile.pdf" http://localhost:8000/jobs

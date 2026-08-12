@@ -4,11 +4,27 @@ Everything version-specific about those libraries is contained here. The imports
 are deferred because they load ~3 GB of TensorFlow SavedModels as a side effect.
 """
 import inspect
+import os
 import threading
+from pathlib import Path
 from typing import Any
 
 from .errors import ModelUnavailable
 from .logging_setup import logger
+
+# Where the Dockerfile bakes the weights. pystow falls back to $HOME/.data when
+# PYSTOW_HOME is unset, which is what a local run outside the image would use.
+MODEL_ROOT = os.environ.get("PYSTOW_HOME") or str(Path.home() / ".data")
+
+# Checked before importing the libraries. They download missing models at import
+# time, and on a host with no outbound access that hangs on a dead socket instead
+# of failing — so an absent file has to be caught here, while we can still say
+# something useful about it. The Dockerfile asserts the same paths at build time.
+_EXPECTED_MODELS = (
+    "DECIMER-V2/DECIMER_model/saved_model.pb",
+    "DECIMER-V2/DECIMER_HandDrawn_model/saved_model.pb",
+    "DECIMER-Segmentation_model/mask_rcnn_molecule.h5",
+)
 
 _load_lock = threading.Lock()
 _segment_fn: Any = None
@@ -24,6 +40,8 @@ def load() -> None:
     with _load_lock:
         if _predict_fn is not None:
             return
+
+        _require_models()
         try:
             from DECIMER import predict_SMILES
             from decimer_segmentation import segment_chemical_structures
@@ -37,6 +55,22 @@ def load() -> None:
         _supports_bboxes = _has_bbox_support(segment_chemical_structures)
         _load_error = None
         logger.info(f"models loaded (bounding boxes: {_supports_bboxes})")
+
+
+def _require_models() -> None:
+    """Fail loudly now rather than let the libraries reach for the network."""
+    global _load_error
+
+    missing = [p for p in _EXPECTED_MODELS if not os.path.exists(os.path.join(MODEL_ROOT, p))]
+    if not missing:
+        return
+
+    _load_error = f"missing model files under {MODEL_ROOT}: {', '.join(missing)}"
+    logger.error(
+        f"{_load_error}. They are baked in at build time; this image was built "
+        "without them, and this host may not be able to download them."
+    )
+    raise ModelUnavailable(_load_error)
 
 
 def _has_bbox_support(fn: Any) -> bool:

@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets. The service sits behind a proxy that checks a session cookie, and
+# consumer projects keep that token in .env — it must never be committed.
+.env
+.env.*
+!.env.example
+
+# Node, for any TypeScript consumer kept alongside this module
+node_modules/
+
+# Local tool state
+.claude/settings.local.json
+
+# macOS
+.DS_Store
+FINDING.md

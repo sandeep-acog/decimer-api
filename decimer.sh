@@ -24,8 +24,14 @@ set -euo pipefail
 
 IMAGE="decimer-api"
 PORT=8000                                    # host port on the compute node
-MODEL_VOLUME="decimer-models"                # caches the ~1 GB weights between runs
 CONTAINER="decimer-api-${SLURM_JOB_ID:-manual}"   # :-manual so it also runs outside sbatch
+
+# NO MODEL VOLUME, deliberately. The ~830 MB of weights live inside the image
+# (see the Dockerfile's model section) so the container needs no network at all.
+# The old `-v decimer-models:/root/.data` mount is gone: Docker seeds a named
+# volume from the image only while the volume is empty, so an existing one would
+# quietly shadow the baked-in models with whatever it happened to be holding.
+# If a `decimer-models` volume is still on a node, delete it: docker volume rm decimer-models
 
 # Build context: the repo checkout containing Dockerfile, main.py and static/.
 BUILD_DIR_HOST="/shared/Slurm-Cluster/sandeep/decimer-api"
@@ -48,7 +54,13 @@ mkdir -p "${DATA_DIR_HOST}"
 # --- Build ---------------------------------------------------------------
 # Safe to run every job: layers are cached, so a rebuild that only touches
 # main.py or static/ takes seconds. The first build pulls ~1.5-2.5 GB
-# (TensorFlow is the bulk) and takes a few minutes.
+# (TensorFlow is the bulk) plus ~830 MB of model weights, and takes a few minutes.
+#
+# THE BUILD NEEDS INTERNET; the container does not. If this node cannot reach
+# PyPI and zenodo.org, build on a machine that can and ship the finished image:
+#   docker save decimer-api | gzip > decimer-api.tar.gz   # on the build machine
+#   gunzip -c decimer-api.tar.gz | docker load            # on this node
+# then comment out the docker build below.
 echo "Building ${IMAGE} from ${BUILD_DIR_HOST} ..."
 docker build --platform linux/amd64 -t "${IMAGE}" "${BUILD_DIR_HOST}"
 echo "Build complete."
@@ -67,6 +79,5 @@ docker run --rm --name "${CONTAINER}" \
   --label description="DECIMER SMILES extraction API" \
   --label port="${PORT}" \
   `# CPU-ONLY FOR NOW — restore with: --gpus "${DOCKER_GPUS}" \ ` \
-  -v ${MODEL_VOLUME}:/root/.data \
   -v ${DATA_DIR_HOST}:/data \
   ${IMAGE}

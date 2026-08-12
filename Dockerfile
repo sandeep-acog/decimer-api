@@ -39,12 +39,53 @@ RUN uv pip install --system --no-cache -c constraints.txt \
         decimer decimer-segmentation \
         fastapi "uvicorn[standard]" python-multipart pdf2image
 
-# Import DECIMER at build time. This is the exact step that has been failing at
-# container start: it downloads the SavedModels and runs tf.saved_model.load. Do
-# it here and a bad dependency set fails the build instead of the first request,
-# and the model files are baked into the image instead of fetched on every cold
-# start.
+# --- Models -------------------------------------------------------------
+# Every weight file must be inside the image. The target hosts cannot reach the
+# internet without an approved exception, so anything not baked here is not a
+# slow first request — it is a container that never becomes ready, because a
+# blocked outbound connection hangs until TCP gives up and then raises.
+#
+# Both libraries download at *import* time, not on first use
+# (DECIMER/decimer.py:111 and decimer_segmentation.py:180 are module-level), so
+# importing them during the build is what puts the files on disk.
+#
+# PYSTOW_HOME pins where they land. Without it pystow uses $HOME/.data, which
+# would move if the container ever ran as a non-root user and send the libraries
+# looking for models that are not there.
+ENV PYSTOW_HOME=/opt/models
+
+# DECIMER: ~570 MB, printed and hand-drawn SavedModels. This is also the step
+# that has been failing at container start, so a bad dependency set fails the
+# build here instead.
 RUN python -c "from DECIMER import predict_SMILES; print('DECIMER import OK')"
+
+# Segmentation: ~260 MB of Mask R-CNN weights. Previously fetched on first
+# start, which is the download this image is meant to eliminate.
+RUN python -c "import decimer_segmentation; print('segmentation import OK')"
+
+# Refuse to ship an image that would download at runtime. app/recognition.py
+# checks these same paths at startup; keep the two lists in step.
+RUN python - <<'PY'
+import os
+import sys
+
+root = os.environ["PYSTOW_HOME"]
+expected = [
+    "DECIMER-V2/DECIMER_model/saved_model.pb",
+    "DECIMER-V2/DECIMER_HandDrawn_model/saved_model.pb",
+    "DECIMER-Segmentation_model/mask_rcnn_molecule.h5",
+]
+missing = [p for p in expected if not os.path.exists(os.path.join(root, p))]
+if missing:
+    sys.exit("models missing from the image: " + ", ".join(missing))
+
+size = sum(
+    os.path.getsize(os.path.join(d, f))
+    for d, _, files in os.walk(root)
+    for f in files
+)
+print(f"baked {size / 1e9:.2f} GB of models into {root}")
+PY
 
 COPY main.py .
 COPY app ./app
