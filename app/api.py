@@ -4,11 +4,11 @@ import os
 from fastapi import APIRouter, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import concurrency, jobs, pipeline, recognition, uploads
+from . import chem, concurrency, jobs, pipeline, recognition, uploads
 from .concurrency import inference_slot
 from .config import INCLUDE_TOKENS, STATIC_DIR, SYNC_QUEUE_WAIT_S
 from .errors import ModelUnavailable
-from .schemas import ErrorResponse, JobAccepted, PredictResponse
+from .schemas import ErrorResponse, JobAccepted, PredictResponse, PropertiesResponse, SmilesRequest
 
 router = APIRouter()
 
@@ -43,6 +43,18 @@ def predict(
             )
     finally:
         uploads.remove(path)
+
+
+@router.post("/properties", response_model=PropertiesResponse, responses=_ERRORS)
+def properties(payload: SmilesRequest):
+    """Canonical/isomeric SMILES, InChI, InChIKey and ECFP for one SMILES string.
+
+    Stateless and independent of /predict: call it again with an edited SMILES
+    (e.g. a user correction in the caller's UI) to get the same properties
+    recomputed for the new string. Does not touch the DECIMER models or the
+    inference slot, so it is never rejected as busy.
+    """
+    return {"smiles": payload.smiles, "properties": chem.properties(payload.smiles)}
 
 
 @router.post("/jobs", status_code=202, response_model=JobAccepted, responses=_ERRORS)

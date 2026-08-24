@@ -160,6 +160,44 @@
   .token-list b.warn { background: var(--warn-soft); }
   .token-list b.bad  { background: var(--danger-soft); }
 
+  /* ---------- RDKit properties ---------- */
+  input[type=text] {
+    font: inherit; font-size: .84rem; font-family: var(--mono);
+    padding: .4rem .55rem;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--panel); color: var(--text);
+    width: 100%;
+  }
+  input[type=text]:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+  details.props-box { margin-top: .5rem; }
+  details.props-box summary { font-size: .76rem; color: var(--muted); cursor: pointer; }
+  .props { display: flex; flex-direction: column; gap: .3rem; margin-top: .5rem; }
+  .prop-row { display: flex; align-items: baseline; gap: .5rem; font-size: .8rem; }
+  .prop-label {
+    color: var(--muted); width: 5.5rem; flex-shrink: 0;
+    font-size: .73rem; text-transform: uppercase; letter-spacing: .04em;
+  }
+  .prop-row code { font-family: var(--mono); font-size: .8rem; overflow-wrap: anywhere; flex: 1; }
+  .prop-row button { flex-shrink: 0; padding: .15rem .5rem; font-size: .72rem; }
+  .prop-empty { color: var(--muted); }
+
+  .props-edit { display: flex; gap: .5rem; margin-top: .7rem; }
+  .props-edit input { flex: 1; }
+  .props-edit button { flex-shrink: 0; }
+
+  .tester-status { margin: .5rem 0 0; font-size: .82rem; color: var(--muted); min-height: 1.1em; }
+  .tester-status.error { color: var(--danger); }
+
+  #props-tester summary {
+    cursor: pointer; font-weight: 600; font-size: .95rem;
+  }
+  #props-tester summary code { font-weight: 500; }
+  .tester-body { margin-top: 1rem; }
+  .tester-row { display: flex; gap: .5rem; }
+  .tester-row input { flex: 1; }
+  .tester-row button { flex-shrink: 0; }
+
   .empty { color: var(--muted); font-size: .9rem; margin: 0; }
 
   .alert {
@@ -180,7 +218,8 @@
 <main>
   <header>
     <h1>Chemical structure &rarr; SMILES</h1>
-    <p>Upload a PDF or image. Structures are detected per page and converted to SMILES.
+    <p>Upload a PDF or image. Structures are detected per page, converted to SMILES, and each
+       one gets canonical/isomeric SMILES, InChI, InChIKey and an ECFP fingerprint from RDKit.
        This page uses the job queue for progress; machine consumers should call
        <code>POST /predict</code> instead &mdash; see the <a href="/docs">API</a>.</p>
   </header>
@@ -190,6 +229,24 @@
     <span>PDF, PNG, JPG, TIFF or BMP</span>
   </div>
   <input type="file" id="picker" accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff,.bmp">
+
+  <details class="panel" id="props-tester" style="margin-top: 1.25rem;">
+    <summary>Test <code>POST /properties</code> with a SMILES string</summary>
+    <div class="tester-body">
+      <p class="note" style="margin-top: 0;">
+        Paste or edit any SMILES and recompute its RDKit properties directly, without
+        uploading a document. This is the same endpoint to call when a user edits a SMILES
+        that came back from <code>/predict</code>.
+      </p>
+      <div class="tester-row">
+        <input type="text" id="pt-input" placeholder="e.g. CC(=O)Oc1ccccc1C(=O)O"
+               autocomplete="off" spellcheck="false">
+        <button id="pt-submit">Get properties</button>
+      </div>
+      <p class="tester-status" id="pt-status"></p>
+      <div id="pt-result"></div>
+    </div>
+  </details>
 
   <section id="status" class="panel" aria-live="polite">
     <div class="status-head">
@@ -222,7 +279,10 @@
     Confidence is the model's own certainty, not a correctness guarantee &mdash; the
     weakest-token score is the one to watch, since a single uncertain stereo bond
     (<code>@</code> / <code>@@</code>) can invalidate an otherwise clean string.
-    Results are kept on the server for one hour.
+    Every structure's <strong>Properties</strong> section lets you edit its SMILES and
+    recompute canonical/isomeric SMILES, InChI, InChIKey and ECFP in place via
+    <code>POST /properties</code> &mdash; useful for checking a manual correction before
+    it goes back into your own system. Results are kept on the server for one hour.
   </footer>
 </main>
 
@@ -244,6 +304,10 @@
   var rList   = document.getElementById("r-list");
   var rEmpty  = document.getElementById("r-empty");
   var pErrors = document.getElementById("page-errors");
+  var ptInput  = document.getElementById("pt-input");
+  var ptSubmit = document.getElementById("pt-submit");
+  var ptStatus = document.getElementById("pt-status");
+  var ptResult = document.getElementById("pt-result");
 
   var POLL_MS = 2000;
   var MAX_RETRIES = 10;   // ~40s of consecutive network failures before giving up
@@ -384,6 +448,125 @@
     return "at " + b.x1 + "," + b.y1 + " · " + (b.x2 - b.x1) + "×" + (b.y2 - b.y1) + "px";
   }
 
+  // one row per RDKit property; a copy button next to anything present, an
+  // em dash for fields InChI's algorithm couldn't derive (organometallics etc.)
+  function propRow(label, value) {
+    var row = node("div", "prop-row");
+    row.appendChild(node("span", "prop-label", label));
+    if (!value) {
+      row.appendChild(node("span", "prop-empty", "—"));
+      return row;
+    }
+    row.appendChild(node("code", "", value));
+    var btn = node("button", "", "Copy");
+    btn.addEventListener("click", function () { copy(value, btn, "Copy"); });
+    row.appendChild(btn);
+    return row;
+  }
+
+  // the properties block for one SMILES: canonical/isomeric/InChI/InChIKey/ECFP.
+  // `p` is null when RDKit could not parse the SMILES at all.
+  function renderPropertyRows(p) {
+    var wrap = node("div", "props");
+    if (!p) {
+      wrap.appendChild(node("p", "empty", "RDKit could not derive properties for this SMILES."));
+      return wrap;
+    }
+    wrap.appendChild(propRow("Canonical", p.canonical_smiles));
+    wrap.appendChild(propRow("Isomeric", p.isomeric_smiles));
+    wrap.appendChild(propRow("InChI", p.inchi));
+    wrap.appendChild(propRow("InChIKey", p.inchikey));
+
+    var ecfpRow = node("div", "prop-row");
+    ecfpRow.appendChild(node("span", "prop-label", "ECFP"));
+    if (p.ecfp && p.ecfp.bits) {
+      ecfpRow.appendChild(node("span", "", "radius " + p.ecfp.radius + " · " +
+        p.ecfp.n_bits + " bits · " + p.ecfp.bits.length + " set"));
+      var btn = node("button", "", "Copy bits");
+      btn.addEventListener("click", function () {
+        copy(JSON.stringify(p.ecfp.bits), btn, "Copy bits");
+      });
+      ecfpRow.appendChild(btn);
+    } else {
+      ecfpRow.appendChild(node("span", "prop-empty", "—"));
+    }
+    wrap.appendChild(ecfpRow);
+    return wrap;
+  }
+
+  // POST /properties for one SMILES string, rendering the result into
+  // resultEl and status/errors into statusEl. Shared by the standalone tester
+  // panel and each structure's inline "edit & recompute" control.
+  function fetchProperties(smiles, statusEl, resultEl, button) {
+    smiles = (smiles || "").trim();
+    if (!smiles) {
+      statusEl.textContent = "Enter a SMILES string first.";
+      statusEl.classList.add("error");
+      return;
+    }
+    button.disabled = true;
+    statusEl.textContent = "Computing…";
+    statusEl.classList.remove("error");
+
+    fetch("/properties", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ smiles: smiles })
+    })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (body) {
+          if (!res.ok) throw new Error(messageOf(body, "Request failed (" + res.status + ")"));
+          return body;
+        });
+      })
+      .then(function (body) {
+        statusEl.textContent = "";
+        statusEl.classList.remove("error");
+        resultEl.innerHTML = "";
+        resultEl.appendChild(renderPropertyRows(body.properties));
+        button.disabled = false;
+      })
+      .catch(function (e) {
+        statusEl.textContent = e.message || "Could not reach the server.";
+        statusEl.classList.add("error");
+        button.disabled = false;
+      });
+  }
+
+  // the "Properties" details box under one extracted structure: the values
+  // DECIMER's own SMILES produced, plus an inline field to edit that SMILES
+  // and recompute them the same way a caller's UI would after a correction.
+  function renderProperties(s) {
+    var box = node("details", "props-box");
+    box.appendChild(node("summary", "", "Properties"));
+
+    var rows = renderPropertyRows(s.properties);
+    box.appendChild(rows);
+
+    var editRow = node("div", "props-edit");
+    var input = document.createElement("input");
+    input.type = "text";
+    input.value = s.smiles;
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    var recompute = node("button", "", "Recompute");
+    editRow.appendChild(input);
+    editRow.appendChild(recompute);
+    box.appendChild(editRow);
+
+    var status = node("p", "tester-status", "");
+    box.appendChild(status);
+
+    recompute.addEventListener("click", function () {
+      fetchProperties(input.value, status, rows, recompute);
+    });
+    input.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") { e.preventDefault(); recompute.click(); }
+    });
+
+    return box;
+  }
+
   function renderStructure(s) {
     var wrap = node("div", "structure");
     var head = node("div", "structure-head");
@@ -398,6 +581,7 @@
     if (s.bbox) conf.appendChild(node("span", "", bbox(s.bbox)));
     wrap.appendChild(conf);
     if (s.tokens && s.tokens.length) wrap.appendChild(renderTokens(s.tokens));
+    wrap.appendChild(renderProperties(s));
     return wrap;
   }
 
@@ -563,6 +747,13 @@
   // dropping outside the zone shouldn't navigate away from the page
   window.addEventListener("dragover", function (e) { e.preventDefault(); });
   window.addEventListener("drop", function (e) { e.preventDefault(); });
+
+  ptSubmit.addEventListener("click", function () {
+    fetchProperties(ptInput.value, ptStatus, ptResult, ptSubmit);
+  });
+  ptInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") { e.preventDefault(); ptSubmit.click(); }
+  });
 
   document.getElementById("copy-all").addEventListener("click", function () {
     if (current) copy((current.smiles || []).join("\n"), this, "Copy all");

@@ -46,6 +46,10 @@ SYNC_QUEUE_WAIT_S = _float("DECIMER_SYNC_QUEUE_WAIT_S", 0.0)
 JOB_TTL_S = _float("DECIMER_JOB_TTL_S", 3600.0)
 MAX_JOBS = _int("DECIMER_MAX_JOBS", 200)
 
+# ECFP (Morgan) fingerprint. Radius 2 is the standard "ECFP4" diameter-4 flavor.
+ECFP_RADIUS = _int("DECIMER_ECFP_RADIUS", 2)
+ECFP_N_BITS = _int("DECIMER_ECFP_NBITS", 2048)
+
 STATIC_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static"
 )

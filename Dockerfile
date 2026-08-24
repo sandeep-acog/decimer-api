@@ -39,6 +39,17 @@ RUN uv pip install --system --no-cache -c constraints.txt \
         decimer decimer-segmentation \
         fastapi "uvicorn[standard]" python-multipart pdf2image
 
+# RDKit: derives canonical/isomeric SMILES, InChI, InChIKey and ECFP fingerprints
+# from a SMILES string. Self-contained wheel with no TensorFlow-affecting
+# transitive deps, but kept on its own line anyway per the rule above.
+RUN uv pip install --system --no-cache -c constraints.txt rdkit
+
+# Some RDKit builds silently omit InChI support (MolToInchi returns '' instead
+# of failing), which would only surface later as every inchi/inchikey field
+# quietly going null. Catch that at build time instead.
+RUN python -c "from rdkit import Chem; m = Chem.MolFromSmiles('CCO'); \
+assert Chem.MolToInchi(m), 'RDKit built without InChI support'; print('RDKit import OK')"
+
 # --- Models -------------------------------------------------------------
 # Every weight file must be inside the image. The target hosts cannot reach the
 # internet without an approved exception, so anything not baked here is not a

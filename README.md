@@ -4,15 +4,16 @@ A small FastAPI service that extracts chemical structures from PDFs and images a
 
 - **DECIMER-Segmentation** — finds and crops chemical-structure depictions on a page (Mask R-CNN).
 - **DECIMER** — converts each cropped structure image into a SMILES string (EfficientNetV2-M encoder + Transformer decoder).
+- **RDKit** — derives canonical/isomeric SMILES, InChI, InChIKey and an ECFP fingerprint from each SMILES.
 
-You send a file, it returns the SMILES for every structure found.
+You send a file, it returns the SMILES for every structure found, plus the RDKit properties derived from each one.
 
 ---
 
 ## What it does
 
 ```
-PDF / image  ──▶  rasterize (poppler)  ──▶  segment structures  ──▶  predict SMILES  ──▶  JSON
+PDF / image  ──▶  rasterize (poppler)  ──▶  segment structures  ──▶  predict SMILES  ──▶  RDKit properties  ──▶  JSON
 ```
 
 For PDFs, pages are rasterized and processed **strictly one at a time** to keep memory low, so multi-page documents don't exhaust RAM.
@@ -42,6 +43,7 @@ app/uploads.py         validation + streaming to a temp file, size cap
 app/rendering.py       PDF page counting and one-page-at-a-time rasterizing
 app/recognition.py     the only module that knows about DECIMER's API surface
 app/confidence.py      geometric / arithmetic / weakest-token summaries
+app/chem.py            the only module that knows about RDKit's API surface
 app/pipeline.py        document -> pages -> structures; no HTTP, no threads
 app/concurrency.py     the single inference slot every entry point shares
 app/deadline.py        document and page budgets, checked between units of work
@@ -164,7 +166,14 @@ Open **http://localhost:8000/docs**. Expand `POST /predict`, click **Try it out*
             "min_token_index": 7,
             "token_count": 18
           },
-          "tokens": [{ "token": "C", "confidence": 0.998 }]
+          "tokens": [{ "token": "C", "confidence": 0.998 }],
+          "properties": {
+            "canonical_smiles": "CC1=NC=C(C(=O)O)S1",
+            "isomeric_smiles": "CC1=NC=C(C(=O)O)S1",
+            "inchi": "InChI=1S/C6H7NO2S/c1-4-5(6(8)9)3-10-2-7-4/h2-3H,1H3,(H,8,9)",
+            "inchikey": "MFRCZYUUKMFJQP-UHFFFAOYSA-N",
+            "ecfp": { "radius": 2, "n_bits": 2048, "bits": [33, 80, 294, 807] }
+          }
         }
       ]
     }
@@ -188,8 +197,8 @@ Top level:
   `duration_ms`, and `width`/`height` in pixels (the frame `bbox` refers to; `null` if the page
   could not be rendered).
 - `errors` — every page error aggregated, so a caller can check one field. Each entry is
-  `{page, stage, message}` with `stage` one of `render`, `segment`, `predict`, `deadline`,
-  `limit`. `page` is `0` for document-level problems.
+  `{page, stage, message}` with `stage` one of `render`, `segment`, `predict`, `properties`,
+  `deadline`, `limit`. `page` is `0` for document-level problems.
 - `truncated` — the document was longer than `DECIMER_MAX_PAGES` and the tail was skipped.
 - `timed_out` — the document budget ran out; processing stopped early and kept what it had.
 
@@ -211,6 +220,44 @@ Per structure:
   still looks healthy.
 - `tokens` is the full token-by-token breakdown. Pass `?include_tokens=false` to drop it when
   you only need the summaries — on a structure-dense document it is most of the payload.
+- `properties` is what RDKit derives from `smiles`: `canonical_smiles` (stereochemistry
+  stripped), `isomeric_smiles` (stereochemistry retained), `inchi`, `inchikey`, and `ecfp`
+  (`{radius, n_bits, bits}` — `bits` is the sorted list of set positions in the folded Morgan
+  fingerprint, radius 2 / "ECFP4" by default). `inchi` and `inchikey` are `null` together on the
+  rare structure InChI's algorithm can't represent (e.g. some organometallics); `properties`
+  itself is `null` only if RDKit couldn't parse DECIMER's own SMILES output at all, which is
+  recorded as a `properties`-stage error on that page. See [Editing a SMILES](#editing-a-smiles)
+  to recompute this for a corrected string.
+
+### Editing a SMILES
+
+`POST /properties` takes a bare SMILES string and returns the same `properties` block described
+above, independently of `/predict`. Use it when a caller lets a user edit a SMILES returned
+earlier and needs canonical/isomeric SMILES, InChI, InChIKey and ECFP recomputed for the
+corrected string.
+
+```bash
+curl -X POST -H "Content-Type: application/json" \
+     -d '{"smiles": "CC1=NC=C(C(=O)O)S1"}' \
+     http://localhost:8000/properties
+```
+
+```json
+{
+  "smiles": "CC1=NC=C(C(=O)O)S1",
+  "properties": {
+    "canonical_smiles": "CC1=NC=C(C(=O)O)S1",
+    "isomeric_smiles": "CC1=NC=C(C(=O)O)S1",
+    "inchi": "InChI=1S/C6H7NO2S/c1-4-5(6(8)9)3-10-2-7-4/h2-3H,1H3,(H,8,9)",
+    "inchikey": "MFRCZYUUKMFJQP-UHFFFAOYSA-N",
+    "ecfp": { "radius": 2, "n_bits": 2048, "bits": [33, 80, 294, 807] }
+  }
+}
+```
+
+An unparseable string returns `400 invalid_smiles` through the same error envelope as every
+other endpoint. This route never touches the DECIMER models or the single inference slot, so
+it always answers immediately and is never rejected as `busy`.
 
 ### Error format
 
@@ -224,6 +271,7 @@ Every non-2xx response uses one envelope:
 |---|---|---|
 | `unsupported_file_type` | 400 | extension not in the supported list |
 | `invalid_document` | 400 | empty upload, or a PDF/image poppler or PIL can't read |
+| `invalid_smiles` | 400 | `POST /properties` got a string RDKit can't parse |
 | `file_too_large` | 413 | over `DECIMER_MAX_UPLOAD_MB` |
 | `busy` | 429 | another document holds the inference slot; `Retry-After` is set |
 | `job_not_found` | 404 | job expired or the server restarted |
@@ -254,6 +302,8 @@ All environment variables, with defaults:
 | `DECIMER_PAGE_TIMEOUT_S` | `300` | per-page budget, never outlives the document budget |
 | `DECIMER_SYNC_QUEUE_WAIT_S` | `0` | how long `/predict` waits for the slot before 429 |
 | `DECIMER_INCLUDE_TOKENS` | `true` | default for `include_tokens` |
+| `DECIMER_ECFP_RADIUS` | `2` | Morgan fingerprint radius (2 = "ECFP4") |
+| `DECIMER_ECFP_NBITS` | `2048` | folded fingerprint length `ecfp.bits` indexes into |
 | `DECIMER_JOB_TTL_S` | `3600` | test-page job retention |
 | `DECIMER_MAX_JOBS` | `200` | test-page job cap |
 | `PYSTOW_HOME` | `/opt/models` | where the baked model weights live; set by the Dockerfile. Changing it at runtime points the service at an empty directory and startup fails with `model_unavailable`. |
@@ -496,6 +546,10 @@ curl -s -X POST -F "file=@yourfile.pdf" http://localhost:8000/predict \
 # test (returns immediately, then poll)
 curl -X POST -F "file=@yourfile.pdf" http://localhost:8000/jobs
 curl http://localhost:8000/jobs/<id>
+
+# recompute properties for an edited SMILES
+curl -X POST -H "Content-Type: application/json" \
+     -d '{"smiles": "CCO"}' http://localhost:8000/properties
 
 # stop / remove
 docker stop <name> && docker rm <name>

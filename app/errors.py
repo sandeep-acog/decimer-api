@@ -20,6 +20,11 @@ class InvalidDocument(DecimerError):
     code = "invalid_document"
 
 
+class InvalidSmiles(DecimerError):
+    status_code = 400
+    code = "invalid_smiles"
+
+
 class JobNotFound(DecimerError):
     status_code = 404
     code = "job_not_found"

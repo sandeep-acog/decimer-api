@@ -34,6 +34,23 @@ class BoundingBox(BaseModel):
     y2: int = Field(description="Bottom edge.")
 
 
+class ECFPFingerprint(BaseModel):
+    radius: int = Field(description="Morgan radius; 2 is the standard ECFP4 diameter-4 flavor.")
+    n_bits: int = Field(description="Length of the folded bit vector `bits` indexes into.")
+    bits: list[int] = Field(description="Sorted indices of set bits (sparse form).")
+
+
+class MoleculeProperties(BaseModel):
+    canonical_smiles: str = Field(description="RDKit canonical form, stereochemistry stripped.")
+    isomeric_smiles: str = Field(description="RDKit canonical form, stereochemistry retained.")
+    inchi: str | None = Field(
+        default=None,
+        description="Null when RDKit's InChI algorithm can't represent this structure.",
+    )
+    inchikey: str | None = Field(default=None, description="Null whenever inchi is null.")
+    ecfp: ECFPFingerprint
+
+
 class Structure(BaseModel):
     page: int
     index: int = Field(description="Position within the page, in detection order.")
@@ -45,11 +62,14 @@ class Structure(BaseModel):
     tokens: list[TokenConfidence] | None = Field(
         default=None, description="Omitted when include_tokens=false."
     )
+    properties: MoleculeProperties | None = Field(
+        default=None, description="Null if RDKit could not parse DECIMER's own SMILES output."
+    )
 
 
 class PageError(BaseModel):
     page: int = Field(description="0 for document-level problems.")
-    stage: str = Field(description="render | segment | predict | deadline | limit")
+    stage: str = Field(description="render | segment | predict | properties | deadline | limit")
     message: str
 
 
@@ -104,3 +124,12 @@ class JobAccepted(BaseModel):
     id: str
     status: str
     queued_behind: int
+
+
+class SmilesRequest(BaseModel):
+    smiles: str = Field(description="A SMILES string, e.g. one returned by /predict, possibly edited.")
+
+
+class PropertiesResponse(BaseModel):
+    smiles: str = Field(description="Echoes the input string as received.")
+    properties: MoleculeProperties

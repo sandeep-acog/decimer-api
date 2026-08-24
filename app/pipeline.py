@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from . import confidence, recognition, rendering
+from . import chem, confidence, recognition, rendering
 from .config import (
     DOCUMENT_TIMEOUT_S,
     DPI,
@@ -196,6 +196,14 @@ def _process_page(
 
         if not smiles:
             continue
+
+        try:
+            props = chem.properties(smiles)
+        except Exception as e:
+            logger.warning(f"page {page_no} structure {index} property extraction failed: {e}")
+            errors.append(_error(page_no, "properties", e))
+            props = None
+
         structures.append({
             "page": page_no,
             "index": index,
@@ -204,6 +212,7 @@ def _process_page(
             "confidence": confidence.summarize([p for _, p in tokens]),
             "tokens": ([{"token": t, "confidence": p} for t, p in tokens]
                        if include_tokens else None),
+            "properties": props,
         })
 
     return _page(page_no, structures, errors, started, width, height)
