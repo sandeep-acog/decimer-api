@@ -56,13 +56,24 @@ assert Chem.MolToInchi(m), 'RDKit built without InChI support'; print('RDKit imp
 # slow first request — it is a container that never becomes ready, because a
 # blocked outbound connection hangs until TCP gives up and then raises.
 #
-# Both libraries download at *import* time, not on first use
-# (DECIMER/decimer.py:111 and decimer_segmentation.py:180 are module-level), so
-# importing them during the build is what puts the files on disk.
+# DECIMER (predict_SMILES) downloads its weights at *import* time via pystow
+# (DECIMER/decimer.py: `tokenizer, DECIMER_V2, DECIMER_Hand_drawn =
+# get_models(model_urls)` runs at module level), so importing it during the
+# build is what puts those files on disk.
 #
-# PYSTOW_HOME pins where they land. Without it pystow uses $HOME/.data, which
-# would move if the container ever ran as a non-root user and send the libraries
-# looking for models that are not there.
+# decimer-segmentation does NOT behave the same way, despite once having been
+# assumed to here: as of at least 1.3.0 through the current 1.5.0, it has never
+# used pystow, and it loads its Mask R-CNN weights lazily — only the first
+# time segment_chemical_structures() actually runs — into a file next to its
+# own module (decimer_segmentation/mask_rcnn_molecule.h5 inside site-packages).
+# `import decimer_segmentation` alone does not download anything, so it must be
+# forced by calling get_model() directly, or the file is silently absent from
+# the image and the first real request on a network-isolated host fails
+# reaching out to Zenodo instead of using a baked-in file.
+#
+# PYSTOW_HOME pins where DECIMER's weights land. Without it pystow uses
+# $HOME/.data, which would move if the container ever ran as a non-root user
+# and send the library looking for models that are not there.
 ENV PYSTOW_HOME=/opt/models
 
 # DECIMER: ~570 MB, printed and hand-drawn SavedModels. This is also the step
@@ -70,23 +81,42 @@ ENV PYSTOW_HOME=/opt/models
 # build here instead.
 RUN python -c "from DECIMER import predict_SMILES; print('DECIMER import OK')"
 
-# Segmentation: ~260 MB of Mask R-CNN weights. Previously fetched on first
-# start, which is the download this image is meant to eliminate.
-RUN python -c "import decimer_segmentation; print('segmentation import OK')"
+# Segmentation: ~260 MB of Mask R-CNN weights. get_model() is what actually
+# triggers the download and builds the Keras model (validating the weights
+# load, not just that the bytes arrived) — plain `import decimer_segmentation`
+# does neither.
+RUN python -c "\
+from decimer_segmentation.decimer_segmentation import get_model; \
+get_model(); \
+print('segmentation model loaded OK')"
 
 # Refuse to ship an image that would download at runtime. app/recognition.py
-# checks these same paths at startup; keep the two lists in step.
+# checks these same locations at startup (see segmentation_model_path() there)
+# — keep this in step with it.
 RUN python - <<'PY'
+import inspect
 import os
 import sys
 
+from decimer_segmentation.decimer_segmentation import segment_chemical_structures
+
 root = os.environ["PYSTOW_HOME"]
-expected = [
-    "DECIMER-V2/DECIMER_model/saved_model.pb",
-    "DECIMER-V2/DECIMER_HandDrawn_model/saved_model.pb",
-    "DECIMER-Segmentation_model/mask_rcnn_molecule.h5",
+missing = [
+    p for p in (
+        "DECIMER-V2/DECIMER_model/saved_model.pb",
+        "DECIMER-V2/DECIMER_HandDrawn_model/saved_model.pb",
+    )
+    if not os.path.exists(os.path.join(root, p))
 ]
-missing = [p for p in expected if not os.path.exists(os.path.join(root, p))]
+
+# decimer-segmentation stores its weights next to its own module file, not
+# under PYSTOW_HOME.
+seg_model = os.path.join(
+    os.path.dirname(inspect.getfile(segment_chemical_structures)), "mask_rcnn_molecule.h5"
+)
+if not os.path.exists(seg_model):
+    missing.append(seg_model)
+
 if missing:
     sys.exit("models missing from the image: " + ", ".join(missing))
 
@@ -94,8 +124,8 @@ size = sum(
     os.path.getsize(os.path.join(d, f))
     for d, _, files in os.walk(root)
     for f in files
-)
-print(f"baked {size / 1e9:.2f} GB of models into {root}")
+) + os.path.getsize(seg_model)
+print(f"baked {size / 1e9:.2f} GB of models into {root} and {os.path.dirname(seg_model)}")
 PY
 
 COPY main.py .

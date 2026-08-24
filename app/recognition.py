@@ -12,19 +12,28 @@ from typing import Any
 from .errors import ModelUnavailable
 from .logging_setup import logger
 
-# Where the Dockerfile bakes the weights. pystow falls back to $HOME/.data when
-# PYSTOW_HOME is unset, which is what a local run outside the image would use.
+# Where the Dockerfile bakes DECIMER's own weights. pystow falls back to
+# $HOME/.data when PYSTOW_HOME is unset, which is what a local run outside the
+# image would use.
 MODEL_ROOT = os.environ.get("PYSTOW_HOME") or str(Path.home() / ".data")
 
-# Checked before importing the libraries. They download missing models at import
-# time, and on a host with no outbound access that hangs on a dead socket instead
-# of failing — so an absent file has to be caught here, while we can still say
-# something useful about it. The Dockerfile asserts the same paths at build time.
-_EXPECTED_MODELS = (
+# DECIMER (predict_SMILES) downloads these at *import* time via pystow, so they
+# must be checked before that import happens: on a host with no outbound
+# access, a missing file becomes a hang on a dead socket instead of a clean
+# error otherwise. The Dockerfile asserts the same paths at build time.
+#
+# decimer-segmentation is NOT in this list. Unlike DECIMER, it does not use
+# pystow at all: it stores mask_rcnn_molecule.h5 next to its own module file
+# and only loads it lazily, on the first real segment_chemical_structures()
+# call — so `import decimer_segmentation` never touches the network, and its
+# weight file can only be located (and checked) after that import. See
+# _require_segmentation_model() below.
+_EXPECTED_DECIMER_MODELS = (
     "DECIMER-V2/DECIMER_model/saved_model.pb",
     "DECIMER-V2/DECIMER_HandDrawn_model/saved_model.pb",
-    "DECIMER-Segmentation_model/mask_rcnn_molecule.h5",
 )
+
+_SEGMENTATION_MODEL_FILENAME = "mask_rcnn_molecule.h5"
 
 _load_lock = threading.Lock()
 _segment_fn: Any = None
@@ -41,7 +50,7 @@ def load() -> None:
         if _predict_fn is not None:
             return
 
-        _require_models()
+        _require_decimer_models()
         try:
             from DECIMER import predict_SMILES
             from decimer_segmentation import segment_chemical_structures
@@ -50,6 +59,13 @@ def load() -> None:
             logger.exception("model load failed")
             raise ModelUnavailable(f"models could not be loaded: {e}")
 
+        # Only resolvable after the import: this is a path next to the
+        # library's own module file, not a PYSTOW_HOME location. Checked now,
+        # at startup, rather than left for the first real request — a missing
+        # file would otherwise surface as a network timeout deep inside a
+        # page's segmentation step instead of a clean model_unavailable.
+        _require_segmentation_model(segment_chemical_structures)
+
         _segment_fn = segment_chemical_structures
         _predict_fn = predict_SMILES
         _supports_bboxes = _has_bbox_support(segment_chemical_structures)
@@ -57,11 +73,11 @@ def load() -> None:
         logger.info(f"models loaded (bounding boxes: {_supports_bboxes})")
 
 
-def _require_models() -> None:
-    """Fail loudly now rather than let the libraries reach for the network."""
+def _require_decimer_models() -> None:
+    """Fail loudly now rather than let DECIMER's import reach for the network."""
     global _load_error
 
-    missing = [p for p in _EXPECTED_MODELS if not os.path.exists(os.path.join(MODEL_ROOT, p))]
+    missing = [p for p in _EXPECTED_DECIMER_MODELS if not os.path.exists(os.path.join(MODEL_ROOT, p))]
     if not missing:
         return
 
@@ -69,6 +85,34 @@ def _require_models() -> None:
     logger.error(
         f"{_load_error}. They are baked in at build time; this image was built "
         "without them, and this host may not be able to download them."
+    )
+    raise ModelUnavailable(_load_error)
+
+
+def segmentation_model_path(segment_fn: Any) -> str:
+    """Where decimer-segmentation actually looks for its weights: a file next
+    to its own module, resolved from the imported function itself rather than
+    hardcoded, so a future repackaging can't silently desync this from reality
+    the way the old PYSTOW_HOME assumption did. The Dockerfile's build-time
+    verification step uses this same approach — keep the two in step.
+    """
+    module_dir = os.path.dirname(inspect.getfile(segment_fn))
+    return os.path.join(module_dir, _SEGMENTATION_MODEL_FILENAME)
+
+
+def _require_segmentation_model(segment_fn: Any) -> None:
+    global _load_error
+
+    path = segmentation_model_path(segment_fn)
+    if os.path.exists(path):
+        return
+
+    _load_error = f"missing segmentation model file: {path}"
+    logger.error(
+        f"{_load_error}. decimer-segmentation stores its weights next to its "
+        "own module rather than under PYSTOW_HOME, and loads them lazily on "
+        "first use — the Dockerfile must call get_model() directly at build "
+        "time (importing the module alone does not download it)."
     )
     raise ModelUnavailable(_load_error)
 

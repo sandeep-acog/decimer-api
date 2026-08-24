@@ -448,20 +448,52 @@ The hand-drawn model is downloaded and loaded into memory even though this servi
 `DECIMER/decimer.py` loads both at import, and there is no flag to skip one. It is part of why the
 process sits near 3 GB.
 
-**How they get there.** Both libraries download at *import* time, not on first use, so the
-Dockerfile simply imports them during the build and the files land on disk. `ENV PYSTOW_HOME=/opt/models`
-pins the location; without it pystow uses `$HOME/.data`, which would move if the container ever ran
-as a non-root user. A verification step then fails the build if any file is missing, so an image
-that would try to download at runtime cannot ship.
+**The two libraries get their weights onto disk differently, and the Dockerfile has to know both.**
 
-**Startup checks before it loads.** `app/recognition.py` verifies the three files exist before
-importing anything, and raises `model_unavailable` naming the missing paths if not. Without that
-check a missing model becomes a hang instead of an error.
+DECIMER (`predict_SMILES`) downloads its two SavedModels at *import* time via
+[pystow](https://github.com/cthoyt/pystow): `DECIMER/decimer.py` runs
+`tokenizer, DECIMER_V2, DECIMER_Hand_drawn = get_models(model_urls)` at module level, so simply
+`import`ing it during the build is enough to put the files on disk. `ENV PYSTOW_HOME=/opt/models`
+pins where pystow puts them; without it, it falls back to `$HOME/.data`, which would move if the
+container ever ran as a non-root user.
+
+`decimer-segmentation` does **not** work the same way, despite once having been assumed to here —
+that mismatch was the cause of containers that built and started fine but still tried to reach
+`zenodo.org` on the first real page. As of at least version 1.3.0 through the current 1.5.0, it has
+never used pystow at all: `mask_rcnn_molecule.h5` is downloaded into a file sitting next to the
+library's own module inside `site-packages` (`decimer_segmentation/mask_rcnn_molecule.h5`), and only
+on the first real call to `segment_chemical_structures()` — `import decimer_segmentation` alone
+downloads nothing. The Dockerfile now forces this by calling `get_model()` directly during the
+build:
+
+```dockerfile
+RUN python -c "\
+from decimer_segmentation.decimer_segmentation import get_model; \
+get_model(); \
+print('segmentation model loaded OK')"
+```
+
+A verification step then fails the build if any of the three files is missing — the two DECIMER
+SavedModels under `PYSTOW_HOME`, and the segmentation weights resolved from
+`decimer_segmentation`'s own module location via `inspect.getfile()` rather than a hardcoded path,
+so a future repackaging of that library breaks the build loudly instead of silently shipping an
+image that downloads at runtime.
+
+**Startup checks before it loads.** `app/recognition.py` mirrors this same split. It verifies
+DECIMER's two files exist *before* importing it (that import is what would otherwise reach for the
+network), then imports both libraries, then verifies the segmentation weight file at its
+dynamically-resolved `site-packages` path *after* importing `decimer_segmentation` (safe, since
+that import alone never touches the network). Either check failing raises `model_unavailable` at
+startup, naming the missing path, rather than leaving it to surface as a network timeout deep
+inside a page's segmentation step.
 
 **Don't mount a model volume.** Docker seeds a named volume from the image only while the volume is
-empty, so a pre-existing one silently shadows the baked-in weights. If you upgrade the
-`decimer-segmentation` package, rebuild the image — do not try to refresh weights in place, since
-the segmentation loader only checks whether the file exists, never whether it's current.
+empty, so a pre-existing one silently shadows the baked-in weights — this still applies to
+`PYSTOW_HOME`, where DECIMER's own two files live. It does not apply to the segmentation weights,
+since they live inside `site-packages` rather than under `PYSTOW_HOME` and nothing here documents
+mounting a volume over the Python installation. If you upgrade the `decimer-segmentation` package,
+rebuild the image either way — do not try to refresh weights in place, since the segmentation
+loader only checks whether the file exists, never whether it's current.
 
 ---
 
